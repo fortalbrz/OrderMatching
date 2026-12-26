@@ -42,3 +42,7 @@
 *.exe
 *.out
 *.app
+
+# Build folders
+build*/
+.superpowers/

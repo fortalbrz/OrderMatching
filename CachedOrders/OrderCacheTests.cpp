@@ -326,6 +326,42 @@ TEST_F(OrderCacheTest, M2_MatchingSizeTest_MultipleMatchingCombinations) {
 
 
 
+// Test V1: Converting an order to text must not write to the console
+TEST_F(OrderCacheTest, V1_OrderTest_StrDoesNotPrint) {
+    Order order{"1", "SecId1", "Buy", 5, "User1", "CompanyA"};
+    ::testing::internal::CaptureStdout();
+    std::string text = order.str();
+    std::string printed = ::testing::internal::GetCapturedStdout();
+    ASSERT_EQ(printed, "");
+    ASSERT_EQ(text, "order{id: 1, security: SecId1, side: Buy, qty: 5, working: 5, filled: 0, user: User1, company: CompanyA}");
+}
+
+// Test V2: Copies of an order have their own lock, shared locks stack and exclude exclusive ones
+TEST_F(OrderCacheTest, V2_OrderTest_LockIsPerCopy) {
+    Order order{"1", "SecId1", "Buy", 5, "User1", "CompanyA"};
+    ASSERT_FALSE(order.unlock());
+    ASSERT_TRUE(order.lock());
+    ASSERT_FALSE(order.lock());
+    ASSERT_TRUE(order.locked());
+
+    Order copy = order;
+    ASSERT_FALSE(copy.locked());
+    ASSERT_TRUE(copy.lock());
+    ASSERT_TRUE(copy.unlock());
+
+    ASSERT_TRUE(order.locked());
+    ASSERT_TRUE(order.unlock());
+
+    ASSERT_TRUE(order.lock(true));
+    ASSERT_TRUE(order.lock(true));
+    ASSERT_FALSE(order.lock());
+    ASSERT_TRUE(order.unlock(true));
+    ASSERT_TRUE(order.unlock(true));
+    ASSERT_FALSE(order.unlock(true));
+    ASSERT_FALSE(order.locked());
+}
+
+
 #ifdef EXTENDED_TESTING
 
 //  Extended Test 0: Order Sorting (by working lots: used on greedy sorted algorithm)

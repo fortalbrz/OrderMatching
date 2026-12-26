@@ -723,10 +723,7 @@ void OrderCache::cancelOrders(orders_keys& orders, unsigned int minQty) {
 		std::vector<std::thread> threads;
 
 		// creates a "removal" thread for each order chunk set (of size "chunkSize")
-		utils::chunks(orders.begin(), orders.end(), chunkSize,
-			[&](orders_keys::iterator start, orders_keys::iterator end) {
-				threads.push_back(std::thread(&OrderCache::cancelOrdersRange, this, orders, start, end, minQty));
-			});
+
 				
 		// waits for all threads to finish
 		for (auto& thread : threads)

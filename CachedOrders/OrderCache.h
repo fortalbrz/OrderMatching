@@ -97,35 +97,24 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 /*----------------------------------------------------------------
     Uncomment this if required (see file header for reference)
  ----------------------------------------------------------------*/
-#define USE_CACHED_MATCHING_AT_ADD_ORDER
-// #define EXTENDED_INTERFACE
 // #define EXTENDED_TESTING
 // #define SHOW_EXECUTION_TIMES
 // #define THROW_EXCEPTIONS
 // #define _DEBUG
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
-
-/*----------------------------------------------------------------
-    MACRO PARAMETERS
- ----------------------------------------------------------------*/
-constexpr unsigned int DELETE_CHUNK_SIZE = 64; // this is arbitrary
-
-
-#include <string>
-#include <vector>
-#include <list>
-#include <unordered_map>
-#include <unordered_set>
-#include <shared_mutex>
-#include <chrono>
-#include <sstream>
-#include <iostream>
-#include <mutex>
-
-#ifdef THROW_EXCEPTIONS
-#include <stdexcept>
 #endif
 
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
 
 
 /*----------------------------------------------------------------
@@ -135,129 +124,87 @@ constexpr unsigned int DELETE_CHUNK_SIZE = 64; // this is arbitrary
 namespace utils {
 
     /// <summary>
-    /// multithread string buffer (C++17 implementation)
-    /// </summary>
-    /// <seealso cref="std::ostringstream" />
-    class syncbuffer : public std::stringbuf
-    {
-    public:
-
-        syncbuffer() = default;
-
-        ~syncbuffer() {
-            sync();
-        }
-
-        /// <summary>
-        /// Synchronizes this instance (writes to console - thread-safe.
-        /// </summary>
-        /// <returns></returns>
-        int sync()
-        {
-            // when the buffer is sync, send to console in thread-safe fashion
-            static std::mutex _mutex;
-            std::lock_guard<std::mutex> guard(_mutex);
-            std::cout << str();
-        }
-
-    private:
-        static std::mutex _mutex;
-    };
-
-
-    /// <summary>
-    /// multithread string stream (a.k.a., "std::cout") (C++17 implementation)
+    /// Thread-safe console stream (C++17 stand-in for C++20's std::osyncstream): text is
+    /// buffered and written in one piece on flush() or when the object is destroyed.
     /// </summary>
     /// <seealso cref="std::ostringstream" />
     class osyncstream : public std::ostringstream
     {
     public:
 
-        osyncstream() : std::ostringstream() { }
+        osyncstream() = default;
 
-        ~osyncstream() {
-            // when the object is destroyed, send to buffered stream 
-            // to console thread-safelly
+        ~osyncstream() override {
             flush();
         }
 
         /// <summary>
-        /// Flushes this instance (writes to console - thread-safe.
-        /// </summary>
-        /// <returns></returns>
+        /// Writes the buffered text to the console and empties the buffer (thread-safe).
         /// </summary>
         void flush() {
-            // thread-safe flush
-            static std::mutex _mutex;
-            std::lock_guard<std::mutex> guard(_mutex);
-            std::cout << this->str();
-            // clear string buffer
-            this->clean();
+            const std::string text = str();
+            if (!text.empty()) {
+                static std::mutex consoleMutex;
+                std::lock_guard<std::mutex> guard(consoleMutex);
+                std::cout << text << std::flush;
+            }
+            clean();
         }
 
         /// <summary>
-        /// Cleans this instance.
+        /// Discards the buffered text.
         /// </summary>
         void clean() {
-            // clear string buffer
-            this->str(std::string());
-            this->clear();
+            str(std::string());
+            clear();
         }
-
-        /// <summary>
-        /// Add value to stream
-        /// </summary>
-        /// <typeparam name="T"></typeparam>
-        /// <param name=""></param>
-        template <typename T>
-        void add(const T&) {
-            ((std::ostringstream)(*this)).operator<<(t);
-        }
-
-
-        template <typename T>
-        friend osyncstream& operator<<(osyncstream& os, const T& value) {
-            ((std::ostringstream&)os) << value;
-            return os;
-        }
-
-    private:
-        static std::mutex _mutex;
     };
 
 
     /// <summary>
-    /// Process an interator in chunks of the specified size
+    /// Non-blocking reader/writer lock for a single object, without heap allocation.
+    /// The lock belongs to one object: copies always start unlocked.
     /// </summary>
-    /// <typeparam name="Iterator">iterator type</typeparam>
-    /// <typeparam name="Func">functor type</typeparam>
-    /// <typeparam name="Distance">chunk size type</typeparam>
-    /// <param name="begin">starting interator</param>
-    /// <param name="end">finishing interator</param>
-    /// <param name="chunkSize">chunk size</param>
-    /// <param name="functor">processing functor</param>
-    /// <param name="maxChunks">[optional] number max of chunks to process (default: all)</param>
-    template<typename Iterator, typename Func, typename Distance>
-    void chunks(Iterator begin, Iterator end, Distance chunkSize, Func functor, unsigned int maxChunks = UINT_MAX) {
-        Iterator chunkBegin;
-        Iterator chunkEnd;
-        chunkEnd = chunkBegin = begin;
-        unsigned int counter = 1;
+    class ObjectLock
+    {
+    public:
 
-        do {
-            // gets the chunk end position
-            if (std::distance(chunkEnd, end) < chunkSize)
-                chunkEnd = end;
-            else
-                std::advance(chunkEnd, chunkSize);
+        ObjectLock() noexcept = default;
+        ObjectLock(const ObjectLock&) noexcept { }
+        ObjectLock& operator=(const ObjectLock&) noexcept { return *this; }
 
-            // process current chunk
-            functor(chunkBegin, chunkEnd);
+        bool tryLock() noexcept {
+            int expected = 0;
+            return m_state.compare_exchange_strong(expected, EXCLUSIVE, std::memory_order_acquire, std::memory_order_relaxed);
+        }
 
-            // next chunk
-            chunkBegin = chunkEnd;
-        } while (std::distance(chunkBegin, end) > 0 && counter++ < maxChunks);
-    }
+        bool tryLockShared() noexcept {
+            int readers = m_state.load(std::memory_order_relaxed);
+            while (readers >= 0)
+                if (m_state.compare_exchange_weak(readers, readers + 1, std::memory_order_acquire, std::memory_order_relaxed))
+                    return true;
+            return false;
+        }
+
+        bool unlock() noexcept {
+            int expected = EXCLUSIVE;
+            return m_state.compare_exchange_strong(expected, 0, std::memory_order_release, std::memory_order_relaxed);
+        }
+
+        bool unlockShared() noexcept {
+            int readers = m_state.load(std::memory_order_relaxed);
+            while (readers > 0)
+                if (m_state.compare_exchange_weak(readers, readers - 1, std::memory_order_release, std::memory_order_relaxed))
+                    return true;
+            return false;
+        }
+
+        bool locked() const noexcept { return m_state.load(std::memory_order_acquire) != 0; }
+
+    private:
+        static constexpr int EXCLUSIVE = -1;
+        std::atomic<int> m_state{ 0 };   // -1: exclusive, 0: free, n > 0: n readers
+    };
 }
 
 
@@ -271,196 +218,150 @@ namespace utils {
 /// </summary>
 class Order
 {
- 
+
  public:
-         
-     /// <summary>
-     /// Initializes a new instance of the <see cref="Order"/> class.
-     /// </summary>
-     /// <param name="ordId">The ord identifier.</param>
-     /// <param name="secId">The sec identifier.</param>
-     /// <param name="side">The side.</param>
-     /// <param name="qty">The qty.</param>
-     /// <param name="user">The user.</param>
-     /// <param name="company">The company.</param>
-     Order(
-      const std::string& ordId,
-      const std::string& secId,
-      const std::string& side,
+
+  /// <summary>
+  /// Initializes a new instance of the <see cref="Order"/> class.
+  /// </summary>
+  /// <param name="ordId">The order identifier.</param>
+  /// <param name="secId">The security identifier.</param>
+  /// <param name="side">The side: "Sell", anything else is a buy.</param>
+  /// <param name="qty">The quantity of lots.</param>
+  /// <param name="user">The user.</param>
+  /// <param name="company">The company.</param>
+  Order(
+      std::string ordId,
+      std::string secId,
+      std::string side,
       const unsigned int qty,
-      const std::string& user,
-      const std::string& company)
-      : m_orderId(ordId),
-        m_securityId(secId),
-        m_side(side),
+      std::string user,
+      std::string company)
+      : m_orderId(std::move(ordId)),
+        m_securityId(std::move(secId)),
+        m_side(std::move(side)),
+        m_user(std::move(user)),
+        m_company(std::move(company)),
         m_qty(qty),
-        m_user(user),
-        m_company(company) {
-      m_workingQty = qty; 
-      m_mutex = std::make_shared<std::shared_mutex>();
-      m_locked = false;
-  }
-  
-  /// <summary>
-  /// Gets the order unique identifier.
-  /// </summary>
-  /// <returns></returns>
-  std::string orderId() const { return m_orderId; }  
+        m_workingQty(qty) { }
 
-  /// <summary>
-  /// Gets the security unique identifier.
-  /// </summary>
-  /// <returns></returns>
-  std::string securityId() const { return m_securityId; }  
+  // Text getters return a reference on a named order (no copy) and a value on a
+  // temporary one, so "cache.getOrder(id).user()" never dangles.
 
-  /// <summary>
-  /// Gets order sides ("Buy"/"Sell").
-  /// </summary>
-  /// <returns></returns>
-  std::string side() const { return m_side; }  
+  /// <summary>Gets the order unique identifier.</summary>
+  const std::string& orderId() const & { return m_orderId; }
+  std::string orderId() && { return std::move(m_orderId); }
 
-  /// <summary>
-  /// Gets the user identifier .
-  /// </summary>
-  /// <returns></returns>
-  std::string user() const { return m_user; }  
+  /// <summary>Gets the security unique identifier.</summary>
+  const std::string& securityId() const & { return m_securityId; }
+  std::string securityId() && { return std::move(m_securityId); }
 
-  /// <summary>
-  /// Gets the Company identifier
-  /// </summary>
-  /// <returns></returns>
-  std::string company() const { return m_company; }  
+  /// <summary>Gets order side ("Buy"/"Sell").</summary>
+  const std::string& side() const & { return m_side; }
+  std::string side() && { return std::move(m_side); }
 
-  /// <summary>
-  /// Gets the order quantity of lots.
-  /// </summary>
-  /// <returns></returns>
+  /// <summary>Gets the user identifier.</summary>
+  const std::string& user() const & { return m_user; }
+  std::string user() && { return std::move(m_user); }
+
+  /// <summary>Gets the company identifier.</summary>
+  const std::string& company() const & { return m_company; }
+  std::string company() && { return std::move(m_company); }
+
+  /// <summary>Gets the order quantity of lots.</summary>
   unsigned int qty() const { return m_qty; }
-  
+
   //----------------------------------------------------------------
 
-  /// <summary>
-  /// Gets the number of working lots.
-  /// </summary>
-  /// <returns></returns>
+  /// <summary>Gets the number of working (not filled) lots.</summary>
   unsigned int workingQty() const { return m_workingQty; }
-  
-  /// <summary>
-  /// Gets the number of filled lots.
-  /// </summary>
-  /// <returns></returns>
+
+  /// <summary>Gets the number of filled lots.</summary>
   unsigned int filledQty() const { return m_qty - m_workingQty; }
-    
+
   /// <summary>
-  /// Subtracts the quantity of working lots to the current order.
+  /// Fills the specified quantity of lots (at most the working quantity).
   /// </summary>
-  /// <param name="qty">The qty.</param>
-  inline void fillLots(const unsigned int& qty) {
-      if (m_workingQty > qty)
-          m_workingQty -= qty;
-      else
-          m_workingQty = 0;
+  void fillLots(const unsigned int& qty) {
+      m_workingQty = m_workingQty > qty ? m_workingQty - qty : 0;
   }
 
   /// <summary>
-  /// Adds the specified quantity of working lots to the current order.
+  /// Returns the specified quantity of lots to working (at most the filled quantity).
   /// </summary>
-  /// <param name="qty">The qty.</param>
-  inline void unfillLots(const unsigned int& qty) {
-      m_workingQty += qty;
-      if (m_workingQty > m_qty)
-          m_workingQty = m_qty;
+  void unfillLots(const unsigned int& qty) {
+      m_workingQty = filledQty() > qty ? m_workingQty + qty : m_qty;
   }
-  
-  /// <summary>
-  /// Return true if the order is fully filled (i.e. no working lots), otherwise false.
-  /// </summary>
-  inline bool isFilled() const { return m_workingQty == 0; }
 
-  /// <summary>
-  /// Resets the order matches.
-  /// </summary>
-  inline void resetFills() { m_workingQty = m_qty; }
-  
+  /// <summary>Returns true if the order has no working lots, otherwise false.</summary>
+  bool isFilled() const { return m_workingQty == 0; }
+
+  /// <summary>Resets the order fills.</summary>
+  void resetFills() { m_workingQty = m_qty; }
+
   // ** convenience accessor **
-  unsigned int operator+=(unsigned int qty) { unfillLots(qty); return m_workingQty; }  
+  unsigned int operator+=(unsigned int qty) { unfillLots(qty); return m_workingQty; }
 
   // ** convenience accessor **
   unsigned int operator-=(unsigned int qty) { fillLots(qty); return m_workingQty; }
-  
+
   /// <summary>
-  /// Locks the current order instance.
+  /// Tries to lock this order instance, without waiting. Copies of an order have their own lock.
   /// </summary>
-  /// <param name="readonly">true for read shared access, false to block write acess.</param>
-  /// <returns></returns>
-  //bool lock(const bool shared = false) const {
-  bool lock(const bool shared = false) {
-      m_locked = shared? m_mutex->try_lock_shared(): m_mutex->try_lock();
-	  return m_locked;
-  }
-  
+  /// <param name="shared">true for shared read access, false for exclusive access.</param>
+  /// <returns>true if the lock was taken</returns>
+  bool lock(const bool shared = false) { return shared ? m_lock.tryLockShared() : m_lock.tryLock(); }
+
   /// <summary>
-  /// Unlocks the current order instance.
+  /// Unlocks this order instance.
   /// </summary>
-  /// <param name="readonly">true for read shared access, false to block write acess.</param>
-  bool unlock(const bool shared = false) {
-      if (!m_locked)
-          return false;
+  /// <param name="shared">the same value used on lock().</param>
+  /// <returns>false if the order was not locked in that mode</returns>
+  bool unlock(const bool shared = false) { return shared ? m_lock.unlockShared() : m_lock.unlock(); }
 
-      if (shared)
-          m_mutex->unlock_shared();
-      else
-          m_mutex->unlock(); 
-
-	  m_locked = false;
-	  return true;
-  }
-
-
-  bool locked() const { return m_locked; }
+  bool locked() const { return m_lock.locked(); }
 
   /// <summary>
   /// Returns order as string.
   /// </summary>
-  /// <returns></returns>
   std::string str() const {
-      utils::osyncstream os;
-      os << "order{id: " << orderId() << ", security: " << securityId() << ", side: " << side()
+      std::ostringstream os;
+      os << "order{id: " << m_orderId << ", security: " << m_securityId << ", side: " << m_side
           << ", qty: " << qty() << ", working: " << workingQty() << ", filled: " << filledQty()
-          << ", user: " << user() << ", company: " << company() << "}";
+          << ", user: " << m_user << ", company: " << m_company << "}";
       return os.str();
   }
 
   // ** convenience operator (cast to string) **
   operator std::string() const { return str(); }
-  
+
   /// <summary>
   /// Formatted data operator (printing)
   /// </summary>
-  /// <param name="os">The os.</param>
-  /// <param name="order">The order.</param>
-  /// <returns></returns>
-  friend utils::osyncstream& operator<<(utils::osyncstream& os, const Order& order) {
-      os << order.str();
-      return os;
-  }
-      
+  friend std::ostream& operator<<(std::ostream& os, const Order& order) { return os << order.str(); }
+
  private:
   std::string m_orderId;     // unique order id
   std::string m_securityId;  // security identifier
   std::string m_side;        // side of the order, eg Buy or Sell
-  unsigned int m_qty = 0;    // qty for this order
   std::string m_user;        // user name who owns this order
   std::string m_company;     // company for user
-
-  unsigned int m_workingQty = 0;   
-  bool m_locked = false;
-  std::shared_ptr<std::shared_mutex> m_mutex;  
+  unsigned int m_qty;        // qty for this order
+  unsigned int m_workingQty; // qty not filled yet
+  utils::ObjectLock m_lock;
 };
 
 
-
-
+// LEGACY-BEGIN
+#include <list>
+#include <unordered_map>
+#include <unordered_set>
+#include <shared_mutex>
+#include <thread>
+#include <algorithm>
+#define USE_CACHED_MATCHING_AT_ADD_ORDER
+constexpr unsigned int DELETE_CHUNK_SIZE = 64;
+// LEGACY-END
 /// <summary>
 /// Order Cache interface
 /// </summary>
@@ -523,46 +424,35 @@ typedef typename std::vector<order_ptr> order_list;
 
 
 /// <summary>
-/// Order fill information
-/// 
-/// ** this structure is NOT required for the proposed problem itself, just a "extended feature" **
-/// 
-/// Remark: only used at the OrderCache::GetMatches()/GetMatchesBySecurity() methods
-/// Remark: requeires the definition of EXTENDED_INTERFACE macro in order to be evaluated
+/// Order fill information: a quantity of lots traded between a buy and a sell order.
+///
+/// Remark: returned by OrderCache::getAllOrderMatches()/getOrderMatchesBySecurity()
 /// </summary>
 class OrderFill {
 
  public:
-    OrderFill(
-        const std::string& buyOrderId,
-        const std::string& sellOrderId,
-        const unsigned int qty): 
-        m_buyOrderId(buyOrderId),
-        m_sellOrderId(sellOrderId),
-        m_qty(qty) {  }
+    OrderFill(std::string buyOrderId, std::string sellOrderId, const unsigned int qty) :
+        m_buyOrderId(std::move(buyOrderId)),
+        m_sellOrderId(std::move(sellOrderId)),
+        m_qty(qty) { }
 
-    /// <summary>
-    /// The buy order identifier
-    /// </summary>
-    const std::string buyOrderId() const { return m_buyOrderId; }
-        
-    /// <summary>
-    /// The sell order identifier
-    /// </summary>
-    const std::string sellOrderId() const { return m_sellOrderId; }
+    /// <summary>The buy order identifier</summary>
+    const std::string& buyOrderId() const & { return m_buyOrderId; }
+    std::string buyOrderId() && { return std::move(m_buyOrderId); }
 
-    /// <summary>
-    /// The filled quantity of lots
-    /// </summary>
-    const unsigned int qty() const { return m_qty; }
+    /// <summary>The sell order identifier</summary>
+    const std::string& sellOrderId() const & { return m_sellOrderId; }
+    std::string sellOrderId() && { return std::move(m_sellOrderId); }
+
+    /// <summary>The filled quantity of lots</summary>
+    unsigned int qty() const { return m_qty; }
 
     /// <summary>
     /// Returns order fill as string.
     /// </summary>
-    /// <returns></returns>
     std::string str() const {
-        utils::osyncstream os;
-        os << "order fill {buy: " << buyOrderId() << ", sell: " << sellOrderId() << ", qty: " << qty() << "}";
+        std::ostringstream os;
+        os << "order fill {buy: " << m_buyOrderId << ", sell: " << m_sellOrderId << ", qty: " << qty() << "}";
         return os.str();
     }
 
@@ -572,21 +462,13 @@ class OrderFill {
     /// <summary>
     /// Formatted data operator (printing)
     /// </summary>
-    /// <param name="os">The os.</param>
-    /// <param name="order">The order.</param>
-    /// <returns></returns>
-    friend utils::osyncstream& operator<<(utils::osyncstream& os, const OrderFill& fill) {
-        os << fill.str();
-        return os;
-    }
-    
+    friend std::ostream& operator<<(std::ostream& os, const OrderFill& fill) { return os << fill.str(); }
+
  private:
     std::string m_buyOrderId;
-    std::string m_sellOrderId;    
-    unsigned int m_qty = 0;
+    std::string m_sellOrderId;
+    unsigned int m_qty;
 };
-
-
 
 
 /// <summary>
@@ -859,7 +741,7 @@ private:
     /// <param name="start">start iterator.</param>
     /// <param name="start">end iterator.</param>
     /// <param name="minQty">Only cancel the specified order if the order quantity if greather than minQty value.</param>
-    void OrderCache::cancelOrdersRange(orders_keys& orders, orders_keys::iterator& start, orders_keys::iterator& end, unsigned int minQty = 0);
+    void cancelOrdersRange(orders_keys& orders, orders_keys::iterator& start, orders_keys::iterator& end, unsigned int minQty = 0);
 
 
     /// <summary>
@@ -961,7 +843,7 @@ namespace debug {
             if (msg == "")
                 return getElapsedTime(start);
 
-            return toc(utils::osyncstream(), start, msg);
+            utils::osyncstream o; return toc(o, start, msg);
         }
 
         /// <summary>
