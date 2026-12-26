@@ -17,6 +17,8 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    # GitHub cancels the macOS job when no machine is free: that does not fail the workflow
+    continue-on-error: ${{ matrix.optional || false }}
     strategy:
       fail-fast: false
       matrix:
@@ -25,7 +27,7 @@ jobs:
           - { name: Linux Clang, os: ubuntu-latest, cxx: clang++, type: Release }
           - { name: "Linux ASan + UBSan", os: ubuntu-latest, cxx: clang++, type: RelWithDebInfo, sanitize: "address,undefined" }
           - { name: Linux ThreadSanitizer, os: ubuntu-latest, cxx: clang++, type: RelWithDebInfo, sanitize: thread }
-          - { name: macOS Clang, os: macos-latest, cxx: clang++, type: Release }
+          - { name: macOS Clang, os: macos-latest, cxx: clang++, type: Release, optional: true }
           - { name: Windows MSVC Release, os: windows-2022, type: Release }
           - { name: Windows MSVC Debug, os: windows-2022, type: Debug }
     steps:
