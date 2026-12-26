@@ -1,5 +1,7 @@
 # Implementation for a simple "exchange-like" order matcher.
 
+![logo](docs/img/logo_animated.gif)
+
 May 24th, 2024
 
 [Jorge Albuquerque, Ph.D](https://www.linkedin.com/in/jorgealbuquerque/)
@@ -156,6 +158,13 @@ Opens the file "CachedOrders.sln"
     #define SHOW_EXECUTION_TIMES                   - shows execution times on console
     #define _DEBUG                                 - enables debug messages on console (automatically defined on Visual Studio IDE when selecting "Debug/Release" configuration)
     #define _CRT_SECURE_NO_WARNINGS                - disables some warnings on Visual Studio IDE
+
+
+
+## Author
+
+- **[Jorge Albuquerque](mailto:quantamentalguy@gmail.com)**, Ph.D. [[LinkedIn](https://www.linkedin.com/in/jorgealbuquerque)] [[X](https://x.com/quantamentalguy)]
+- GitHub: [fortalbrz/OrderMatching](https://github.com/fortalbrz/OrderMatching)
 
 
 ## License
