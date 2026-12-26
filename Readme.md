@@ -108,12 +108,12 @@ Measured with GCC 16.2 (`-O3`) on Windows 11, Intel Core i7-8565U (4 cores, 8 th
 | Orders | | Add | Query | Cancel | Cancel by user | Cancel by security | List all |
 |---:|---|---:|---:|---:|---:|---:|---:|
 | 1,000 | before | 1,795 | 447 | 1,316 | 3,241 | 1,215 | 153 |
-| | now | 733 | 26 | 156 | 678 | 116 | 345 |
+| | now | 1,036 | 27 | 155 | 640 | 111 | 336 |
 | 10,000 | before | 2,755 | 439 | 4,509 | 4,739 | 3,881 | 147 |
-| | now | 543 | 25 | 196 | 175 | 84 | 265 |
+| | now | 512 | 26 | 188 | 182 | 87 | 238 |
 | 100,000 | before | 5,284 | 429 | 11,067 | 10,317 | 4,778 | 141 |
-| | now | 581 | 38 | 368 | 133 | 107 | 289 |
-| 1,000,000 | now | 1,069 | 58 | 807 | 321 | 220 | 595 |
+| | now | 544 | 36 | 392 | 172 | 138 | 317 |
+| 1,000,000 | now | 931 | 59 | 659 | 283 | 186 | 471 |
 
 Listing is slower than before because it now works out the filled quantities; in exchange, the cache is only locked while a compact copy is made.
 
@@ -121,10 +121,10 @@ Several threads on the same cache, in million operations per second:
 
 | Threads | Add + cancel, before | now | Add + cancel + 8 queries, before | now |
 |---:|---:|---:|---:|---:|
-| 1 | 0.44 | 3.10 | 1.63 | 12.92 |
-| 2 | 0.14 | 4.20 | 0.53 | 16.23 |
-| 4 | 0.10 | 5.86 | 0.36 | 25.83 |
-| 8 | 0.04 | 6.53 | 0.21 | 29.19 |
+| 1 | 0.44 | 2.56 | 1.63 | 10.66 |
+| 2 | 0.14 | 3.18 | 0.53 | 14.33 |
+| 4 | 0.10 | 4.81 | 0.36 | 21.76 |
+| 8 | 0.04 | 6.25 | 0.21 | 27.96 |
 
 The orders are spread over 200 securities. Adds and cancels on the same security wait for each other, so a single busy security gains little from more threads (queries are not affected).
 
