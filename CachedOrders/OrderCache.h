@@ -208,28 +208,20 @@ class Order
         m_qty(qty),
         m_workingQty(qty) { }
 
-  // Text getters return a reference on a named order (no copy) and a value on a
-  // temporary one, so "cache.getOrder(id).user()" never dangles.
-
   /// <summary>Gets the order unique identifier.</summary>
-  const std::string& orderId() const & { return m_orderId; }
-  std::string orderId() && { return std::move(m_orderId); }
+  std::string orderId() const { return m_orderId; }
 
   /// <summary>Gets the security unique identifier.</summary>
-  const std::string& securityId() const & { return m_securityId; }
-  std::string securityId() && { return std::move(m_securityId); }
+  std::string securityId() const { return m_securityId; }
 
   /// <summary>Gets order side ("Buy"/"Sell").</summary>
-  const std::string& side() const & { return m_side; }
-  std::string side() && { return std::move(m_side); }
+  std::string side() const { return m_side; }
 
   /// <summary>Gets the user identifier.</summary>
-  const std::string& user() const & { return m_user; }
-  std::string user() && { return std::move(m_user); }
+  std::string user() const { return m_user; }
 
   /// <summary>Gets the company identifier.</summary>
-  const std::string& company() const & { return m_company; }
-  std::string company() && { return std::move(m_company); }
+  std::string company() const { return m_company; }
 
   /// <summary>Gets the order quantity of lots.</summary>
   unsigned int qty() const { return m_qty; }
@@ -304,6 +296,8 @@ class Order
   friend std::ostream& operator<<(std::ostream& os, const Order& order) { return os << order.str(); }
 
  private:
+  friend class OrderCache;   // moves the texts out of the orders that it receives
+
   std::string m_orderId;     // unique order id
   std::string m_securityId;  // security identifier
   std::string m_side;        // side of the order, eg Buy or Sell
@@ -378,12 +372,10 @@ class OrderFill {
         m_qty(qty) { }
 
     /// <summary>The buy order identifier</summary>
-    const std::string& buyOrderId() const & { return m_buyOrderId; }
-    std::string buyOrderId() && { return std::move(m_buyOrderId); }
+    std::string buyOrderId() const { return m_buyOrderId; }
 
     /// <summary>The sell order identifier</summary>
-    const std::string& sellOrderId() const & { return m_sellOrderId; }
-    std::string sellOrderId() && { return std::move(m_sellOrderId); }
+    std::string sellOrderId() const { return m_sellOrderId; }
 
     /// <summary>The filled quantity of lots</summary>
     unsigned int qty() const { return m_qty; }
@@ -432,6 +424,7 @@ class OrderCache : public OrderCacheInterface
 
     /// <summary>
     /// Adds the order into current order cache. A duplicated order id is ignored.
+    /// Only the working quantity matches: use Order::resetFills() to offer again lots that were filled.
     /// Remark: O(log c), c = companies trading the security
     /// </summary>
     /// <param name="order">The order.</param>
@@ -445,7 +438,8 @@ class OrderCache : public OrderCacheInterface
     void cancelOrder(const std::string& orderId) override;
 
     /// <summary>
-    /// Cancels the orders for the specified user, in a single step for other threads.
+    /// Cancels the orders for the specified user, in a single step for other threads
+    /// (getMatchingSizeForSecurity() sees that step on one security at a time).
     /// Remark: proportional to the number of orders of the user
     /// </summary>
     /// <param name="user">The user.</param>
@@ -487,8 +481,9 @@ class OrderCache : public OrderCacheInterface
     size_t size() const;
 
     /// <summary>
-    /// Gets a copy of the order with the specified order id. Throws std::out_of_range if there is none.
-    /// Remark: O(1), or O(k log k) if the orders of its security changed since fills were last requested
+    /// Gets a copy of the order with the specified order id. If there is none, throws std::out_of_range
+    /// (std::range_error with THROW_EXCEPTIONS).
+    /// Remark: up to O(k) after a change on its security, then O(1) if many orders are read
     /// </summary>
     /// <param name="orderId">The order identifier.</param>
     Order getOrder(const std::string& orderId) const;

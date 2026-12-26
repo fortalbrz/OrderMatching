@@ -81,7 +81,7 @@ The previous version used the "unsorted greedy" pair matching (Algorithm 1, page
 | `cancelOrdersForUser()` | proportional to the orders of the user |
 | `cancelOrdersForSecIdWithMinimumQty()` | proportional to the orders of the security |
 | `getAllOrders()`, `getAllOrderMatches()` | O(n log n) |
-| `getOrder()` | O(1), or O(k log k) on the first call after a change on the security, k = its orders |
+| `getOrder()` | up to O(k) after a change on the security, k = its orders; then O(1) if many orders are read |
 
 ### Data structures and threads
 
@@ -96,6 +96,7 @@ All methods are thread-safe.
 
  - The matched size is limited to the largest `unsigned int` (it does not overflow).
  - A duplicated order id is ignored. Any side other than "Sell" is a buy.
+ - If an order is partially filled when it is added, only its working quantity matches. To add orders that were read from a cache to another one, call `resetFills()` on them first.
  - `getOrder()` and `operator[]` return a copy of the order.
  - `setMultiThread()` is kept for source compatibility and has no effect. `setVerbose()` controls the console messages of debug builds (`_DEBUG`).
 
@@ -125,6 +126,8 @@ Several threads on the same cache, in million operations per second:
 | 4 | 0.10 | 5.86 | 0.36 | 25.83 |
 | 8 | 0.04 | 6.53 | 0.21 | 29.19 |
 
+The orders are spread over 200 securities. Adds and cancels on the same security wait for each other, so a single busy security gains little from more threads (queries are not affected).
+
 Remark: on this table, "before" uses `std::mutex` in place of `std::shared_timed_mutex`, which does not work reliably under contention on this GCC build.
 
 Reproduce with `runBenchmark`. The numbers depend on the machine and vary between runs.
@@ -138,7 +141,7 @@ Reproduce with `runBenchmark`. The numbers depend on the machine and vary betwee
     cmake --build build --config Release
     ctest --test-dir build -C Release --output-on-failure
 
-GoogleTest is downloaded if it is not installed. Add `-G Ninja` to use Ninja. Options:
+Requires CMake 3.20. GoogleTest is downloaded if it is not installed. Add `-G Ninja` to use Ninja. Options:
 
  - `-DORDERCACHE_NATIVE=ON`: optimizes for the CPU of this machine
  - `-DORDERCACHE_SANITIZE=address,undefined`: enables sanitizers (GCC/Clang)

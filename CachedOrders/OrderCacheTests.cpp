@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
@@ -30,10 +31,24 @@ namespace memory {
         return block;
     }
 
+    // keeps the address of the block right before the aligned part
+    static void* allocateAligned(std::size_t size, std::size_t alignment) {
+        void* block = allocate(size + alignment + sizeof(void*));
+        const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(block) + sizeof(void*);
+        void** aligned = reinterpret_cast<void**>((first + alignment - 1) / alignment * alignment);
+        aligned[-1] = block;
+        return aligned;
+    }
+
     static void release(void* block) noexcept {
         if (block)
             blocks--;
         std::free(block);
+    }
+
+    static void releaseAligned(void* aligned) noexcept {
+        if (aligned)
+            release(static_cast<void**>(aligned)[-1]);
     }
 
     // false if the standard library is a DLL with its own operator new
@@ -53,6 +68,12 @@ void operator delete(void* block) noexcept { memory::release(block); }
 void operator delete[](void* block) noexcept { memory::release(block); }
 void operator delete(void* block, std::size_t) noexcept { memory::release(block); }
 void operator delete[](void* block, std::size_t) noexcept { memory::release(block); }
+void* operator new(std::size_t size, std::align_val_t alignment) { return memory::allocateAligned(size, std::size_t(alignment)); }
+void* operator new[](std::size_t size, std::align_val_t alignment) { return memory::allocateAligned(size, std::size_t(alignment)); }
+void operator delete(void* block, std::align_val_t) noexcept { memory::releaseAligned(block); }
+void operator delete[](void* block, std::align_val_t) noexcept { memory::releaseAligned(block); }
+void operator delete(void* block, std::size_t, std::align_val_t) noexcept { memory::releaseAligned(block); }
+void operator delete[](void* block, std::size_t, std::align_val_t) noexcept { memory::releaseAligned(block); }
 
 
 // Independent reference for the expected results: maximum flow (augmenting paths) over
@@ -110,9 +131,9 @@ namespace oracle {
         return result;
     }
 
-    static TestOrder randomOrder(std::mt19937& rnd, const std::string& id) {
+    static TestOrder randomOrder(std::mt19937& rnd, const std::string& id, unsigned int companies = 4) {
         return TestOrder{ id, "Sec" + std::to_string(rnd() % 3), rnd() % 2 ? "Buy" : "Sell",
-            (unsigned int)(rnd() % 8) * 100, "User" + std::to_string(rnd() % 5), "Company" + std::to_string(rnd() % 4) };
+            (unsigned int)(rnd() % 8) * 100, "User" + std::to_string(rnd() % 5), "Company" + std::to_string(rnd() % companies) };
     }
 }
 
@@ -495,17 +516,17 @@ TEST_F(OrderCacheTest, E3_ExactMatch_LargeTotalsAreCapped) {
 
 // Test E4: Random adds and cancels of every kind agree with the reference after every step
 TEST_F(OrderCacheTest, E4_ExactMatch_RandomAgainstMaxFlow) {
-    for (unsigned int seed = 0; seed < 150; seed++) {
+    for (unsigned int seed = 0; seed < 200; seed++) {   // up to 40 companies: their indexes have to grow
         std::mt19937 rnd(seed);
         OrderCache book;
         book.setVerbose(false);
         std::vector<oracle::TestOrder> live;
         auto removeIf = [&live](auto condition) { live.erase(std::remove_if(live.begin(), live.end(), condition), live.end()); };
 
-        for (int step = 0; step < 60; step++) {
+        for (int step = 0; step < 100; step++) {
             const unsigned int action = rnd() % 20;
             if (action < 14) {
-                live.push_back(oracle::randomOrder(rnd, "Order" + std::to_string(step)));
+                live.push_back(oracle::randomOrder(rnd, "Order" + std::to_string(step), 1 + seed % 40));
                 book.addOrder(live.back().make());
             }
             else if (action < 18) {
@@ -617,6 +638,9 @@ TEST_F(OrderCacheTest, E8_ExactMatch_GetOrderIsACopy) {
 
 // Test E9: When memory runs out at any point of an add, the cache is as before and still works
 TEST_F(OrderCacheTest, E9_ExactMatch_OutOfMemory) {
+    #if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+    return;   // moving a std::string allocates on Visual Studio debug builds, and is not allowed to fail
+    #endif
     const long before = memory::blocks;
     {
         OrderCache book;
@@ -660,13 +684,90 @@ TEST_F(OrderCacheTest, E9_ExactMatch_OutOfMemory) {
 }
 
 
+// Test E10: Memory of cancelled orders is used again
+TEST_F(OrderCacheTest, E10_ExactMatch_MemoryIsReused) {
+    cache.setVerbose(false);
+    auto churn = [this](int count) {
+        for (int i = 0; i < count; i++) {
+            const std::string id = "An order identifier that needs its own memory " + std::to_string(i % 1000);
+            cache.addOrder(Order{id, "SecId1", i % 2 ? "Buy" : "Sell", 10, "User1", "CompanyA"});
+            if (i % 3 == 0)
+                cache.cancelOrder(id);
+            else if (i % 3 == 1)
+                cache.cancelOrdersForUser("User1");
+            else
+                cache.cancelOrdersForSecIdWithMinimumQty("SecId1", 0);
+        }
+        ASSERT_EQ(cache.size(), 0u);
+    };
+    churn(100000);
+    const long before = memory::blocks;
+    churn(100000);
+    ASSERT_LE(memory::blocks, before + 10);
+}
+
+// Test E11: Lots that were filled before the order arrives do not match again
+TEST_F(OrderCacheTest, E11_ExactMatch_PartiallyFilledOrders) {
+    Order partial{"1", "SecId1", "Buy", 100, "User1", "CompanyA"};
+    partial.fillLots(40);
+    Order complete{"2", "SecId1", "Buy", 50, "User1", "CompanyA"};
+    complete.fillLots(50);
+    cache.addOrder(partial);
+    cache.addOrder(complete);
+    ASSERT_EQ(cache.getOrder("1").filledQty(), 40u);
+    cache.addOrder(Order{"3", "SecId1", "Sell", 1000, "User2", "CompanyB"});
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 60u);
+    ASSERT_EQ(cache.getOrder("1").qty(), 100u);
+    ASSERT_EQ(cache.getOrder("1").workingQty(), 0u);
+    ASSERT_EQ(cache.getOrder("3").workingQty(), 940u);
+    for (const Order& order : cache.getAllOrders())
+        ASSERT_EQ(order.workingQty(), order.orderId() == "3" ? 940u : 0u);
+    // the minimum quantity is compared with the whole order
+    cache.cancelOrdersForSecIdWithMinimumQty("SecId1", 100);
+    ASSERT_EQ(cache.size(), 1u);
+    ASSERT_TRUE(cache.exists("2"));
+}
+
+// Test E12: Whoever picks the identifiers cannot make all of them collide with a known prefix
+TEST_F(OrderCacheTest, E12_ExactMatch_CraftedIdentifiers) {
+    cache.setVerbose(false);
+    auto measure = [this](const std::string& prefix) {
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20000; i++)
+            cache.addOrder(Order{prefix + std::to_string(10000000 + i), "SecId1", "Buy", 1, "User1", "CompanyA"});
+        const auto time = std::chrono::steady_clock::now() - start;
+        cache.cancelOrdersForUser("User1");
+        return time;
+    };
+    measure("warm up ");
+    const auto normal = measure("a normal prefix ");
+    for (const unsigned long long constant : { 0xa0761d6478bd642full, 0xe7037ed1a0b428dbull }) {
+        std::string prefix;
+        for (int byte = 0; byte < 8; byte++)
+            prefix += static_cast<char>(constant >> (8 * byte));
+        ASSERT_LT(measure(prefix).count(), normal.count() * 30);
+    }
+}
+
+// Test E13: Text read from an order does not depend on the order staying where it was
+TEST_F(OrderCacheTest, E13_OrderTest_TextIsIndependent) {
+    Order order{"1", "SecId1", "Buy", 100, "User1", "CompanyA"};
+    const std::string& id = order.orderId();
+    cache.addOrder(std::move(order));
+    cache.cancelOrder(id);
+    ASSERT_EQ(cache.size(), 0u);
+}
+
 // Test T1: Threads adding, cancelling, querying and listing at the same time
 TEST_F(OrderCacheTest, T1_Threads_ConcurrentAddCancelQuery) {
     cache.setVerbose(false);
     const unsigned int threadCount = 6, perThread = 6000;
     std::vector<std::vector<oracle::TestOrder>> kept(threadCount);
     std::atomic<bool> stop{ false };
+    std::atomic<int> wrong{ 0 };
     std::vector<std::thread> writers, readers;
+    for (int k = 0; k < 10; k++)
+        cache.addOrder(Order{"fixed" + std::to_string(k), "Sec1", k % 2 ? "Buy" : "Sell", 70, "fixed", "Company1"});
 
     for (unsigned int t = 0; t < threadCount; t++)
         writers.emplace_back([&, t] {
@@ -694,10 +795,18 @@ TEST_F(OrderCacheTest, T1_Threads_ConcurrentAddCancelQuery) {
             while (!stop) {
                 cache.getMatchingSizeForSecurity("Sec" + std::to_string(r));
                 cache.exists("0-1");
-                if (r == 0)
+                if (r == 0) {
                     cache.getAllOrders();
-                else
+                    for (int k = 0; k < 200; k++) {
+                        const Order order = cache.getOrder("fixed" + std::to_string(k % 10));
+                        wrong += order.user() != "fixed" || order.qty() != 70 || order.filledQty() > 70 || order.company() != "Company1";
+                    }
+                }
+                else {
                     cache.getAllOrderMatches();
+                    for (const OrderFill& fill : cache.getOrderMatchesBySecurity("Sec1"))
+                        wrong += fill.qty() == 0 || fill.buyOrderId() == fill.sellOrderId();
+                }
             }
         });
     for (std::thread& w : writers)
@@ -705,6 +814,9 @@ TEST_F(OrderCacheTest, T1_Threads_ConcurrentAddCancelQuery) {
     stop = true;
     for (std::thread& r : readers)
         r.join();
+
+    ASSERT_EQ(wrong, 0);
+    cache.cancelOrdersForUser("fixed");
 
     // the same orders added by a single thread must give the same totals
     OrderCache expected;
@@ -795,6 +907,29 @@ TEST_F(OrderCacheTest, T3_Threads_PairsDuringBatchCancel) {
 }
 
 
+// Test T4: Threads that use a new security and a new user at the same time get the same ones
+TEST_F(OrderCacheTest, T4_Threads_ConcurrentFirstUse) {
+    for (int round = 0; round < 300; round++) {
+        OrderCache book;
+        book.setVerbose(false);
+        std::atomic<int> ready{ 0 };
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; t++)
+            threads.emplace_back([&, t] {
+                ready++;
+                while (ready < 4)
+                    ;
+                book.addOrder(Order{std::to_string(t), "SecId1", t % 2 ? "Buy" : "Sell", 10, "User1", t % 2 ? "CompanyA" : "CompanyB"});
+            });
+        for (std::thread& t : threads)
+            t.join();
+        ASSERT_EQ(book.getMatchingSizeForSecurity("SecId1"), 20u);
+        book.cancelOrdersForUser("User1");
+        ASSERT_EQ(book.size(), 0u);
+    }
+}
+
+
 // Test F1: Earlier orders are filled first, unless that reduces the matched size
 TEST_F(OrderCacheTest, F1_Fills_EarliestFirst) {
     cache.addOrder(Order{"1", "SecId1", "Sell", 100, "User1", "CompanyA"});
@@ -844,9 +979,9 @@ TEST_F(OrderCacheTest, F3_Fills_RandomAreValid) {
         OrderCache book;
         book.setVerbose(false);
         std::vector<oracle::TestOrder> live;
-        const unsigned int count = 1 + rnd() % 14;
+        const unsigned int count = seed % 10 == 0 ? 40 : 1 + rnd() % 14;
         for (unsigned int i = 0; i < count; i++) {
-            live.push_back(oracle::randomOrder(rnd, std::to_string(i)));
+            live.push_back(oracle::randomOrder(rnd, std::to_string(i), seed % 10 == 0 ? 30 : 4));
             live.back().sec = "Sec0";
             live.back().qty = rnd() % 12;
             if (seed % 3 == 0 && rnd() % 2)
@@ -892,7 +1027,8 @@ TEST_F(OrderCacheTest, F3_Fills_RandomAreValid) {
                     continue;
                 earlier.push_back(o);
                 const unsigned long long after = oracle::maxFlow(earlier);
-                ASSERT_EQ(book.getOrder(o.id).filledQty(), after - before) << "seed " << seed << ", order " << o.id;
+                for (int read = 0; read < 3; read++)   // the way it is found changes with the number of reads
+                    ASSERT_EQ(book.getOrder(o.id).filledQty(), after - before) << "seed " << seed << ", order " << o.id;
                 ASSERT_EQ(filled[o.id], after - before) << "seed " << seed << ", order " << o.id;
                 before = after;
             }

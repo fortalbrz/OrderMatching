@@ -98,6 +98,12 @@ constexpr size_t CACHE_LINE = 64;
 /// </summary>
 constexpr size_t PREFETCH_DISTANCE = 8;
 
+/// <summary>
+/// getOrder() finds the fills of one order in O(k). After this many calls without changes on the
+/// security it finds the fills of all of them, in O(k log k), and the next calls are O(1).
+/// </summary>
+constexpr uint32_t READS_BEFORE_SORTING = 16;
+
 enum Side : uint32_t { BUY = 0, SELL = 1 };
 
 
@@ -200,19 +206,25 @@ inline uint64_t read64(const char* p) noexcept { uint64_t v; std::memcpy(&v, p, 
 inline uint64_t read32(const char* p) noexcept { uint32_t v; std::memcpy(&v, p, 4); return v; }
 
 /// <summary>
-/// Text hash on the wyhash construction. The seed is random, so that whoever picks the
-/// identifiers cannot easily make them collide.
+/// Random numbers that make the hashes different on each cache.
 /// </summary>
-inline uint64_t hashText(const std::string& text, uint64_t seed) noexcept {
-	constexpr uint64_t K0 = 0xa0761d6478bd642full, K1 = 0xe7037ed1a0b428dbull;
+struct HashKey {
+	uint64_t seed;
+	uint64_t secret;
+};
+
+/// <summary>
+/// Text hash on the wyhash construction. Nothing that is mixed with the text is a known constant,
+/// so that whoever picks the identifiers cannot easily make them collide.
+/// </summary>
+inline uint64_t hashText(const std::string& text, const HashKey& key) noexcept {
 	const char* p = text.data();
 	const size_t size = text.size();
 	size_t left = size;
-	uint64_t a = 0, b = 0;
+	uint64_t a = 0, b = 0, seed = key.seed;
 
-	seed ^= K0;
 	for (; left > 16; left -= 16, p += 16)
-		seed = mix(read64(p) ^ K1, read64(p + 8) ^ seed);
+		seed = mix(read64(p) ^ key.secret, read64(p + 8) ^ seed);
 
 	if (left >= 8) {
 		a = read64(p);
@@ -227,7 +239,7 @@ inline uint64_t hashText(const std::string& text, uint64_t seed) noexcept {
 			| (static_cast<uint64_t>(static_cast<unsigned char>(p[left >> 1])) << 8)
 			| static_cast<unsigned char>(p[left - 1]);
 	}
-	return mix(K1 ^ size, mix(a ^ K1, b ^ seed));
+	return mix(key.secret ^ size, mix(a ^ key.secret, b ^ seed));
 }
 
 
@@ -496,11 +508,17 @@ class MaxTree {
 /// </summary>
 struct BookData {
 
+	static constexpr uint64_t NO_LIMIT = UINT64_MAX;
+
 	struct Entry {
 		Record* record;
-		uint64_t sequence;      // arrival order
-		uint32_t qty;
-		uint32_t companySide;   // company * 2 + side
+		uint64_t sequence;       // arrival order
+		uint32_t lots;           // that can match: the working quantity on arrival
+		uint32_t companySide;    // company * 2 + side
+		uint32_t filledBefore;   // lots already filled on arrival
+		uint32_t filled;         // lots filled here, if fillsAreValid
+
+		uint32_t qty() const noexcept { return lots + filledBefore; }
 
 		uint32_t side() const noexcept { return companySide & 1; }
 		uint32_t company() const noexcept { return companySide >> 1; }
@@ -533,45 +551,78 @@ struct BookData {
 	}
 
 	/// <summary>
-	/// Distributes the matched size over the orders, on "fills". Each company has a limit per side, that
-	/// leaves enough counterparties for everyone else; within the limits, earlier orders are filled first.
+	/// Most lots that each company may fill on each side (index: Entry::companySide), so that enough
+	/// counterparties are left for everyone else. Orders without a limit are always filled completely;
+	/// the others are filled by arrival. Requires a matched size greater than zero.
 	/// </summary>
+	std::vector<uint64_t> fillLimits() const {
+		const uint64_t size = matchedSize();
+		std::vector<uint64_t> limits(companies.size() * 2, NO_LIMIT);
+		if (lots[BUY] + lots[SELL] - largestCompany < std::min(lots[BUY], lots[SELL])) {
+			// a company with more than half of all lots limits the match: everyone else is
+			// filled, trading with it or among themselves, and it gets the rest
+			size_t largest = 0;
+			while (companies[largest].lots[BUY] + companies[largest].lots[SELL] != largestCompany)
+				largest++;
+			for (const Side side : { BUY, SELL })
+				limits[largest * 2 + side] = size - (lots[side] - companies[largest].lots[side]);
+		}
+		else {
+			// the smaller side is filled: on the other one, a company can only
+			// trade with what is not its own
+			const Side smaller = lots[BUY] <= lots[SELL] ? BUY : SELL;
+			for (size_t c = 0; c < companies.size(); c++)
+				limits[c * 2 + (smaller ^ 1)] = size - companies[c].lots[smaller];
+		}
+		return limits;
+	}
+
+	/// <summary>Finds the filled lots of all orders. O(k log k)</summary>
 	void updateFills() {
 		if (fillsAreValid)
 			return;
-		std::vector<uint32_t> result(entries.size(), 0);
 		const uint64_t size = matchedSize();
-		if (size > 0) {
-			std::vector<uint64_t> limits(companies.size() * 2, UINT64_MAX);
-			if (lots[BUY] + lots[SELL] - largestCompany < std::min(lots[BUY], lots[SELL])) {
-				// a company with more than half of all lots limits the match: everyone else is
-				// filled, trading with it or among themselves, and it gets the rest
-				size_t largest = 0;
-				while (companies[largest].lots[BUY] + companies[largest].lots[SELL] != largestCompany)
-					largest++;
-				for (const Side side : { BUY, SELL })
-					limits[largest * 2 + side] = size - (lots[side] - companies[largest].lots[side]);
-			}
-			else {
-				// the smaller side is filled: on the other one, a company can only
-				// trade with what is not its own
-				const Side smaller = lots[BUY] <= lots[SELL] ? BUY : SELL;
-				for (size_t c = 0; c < companies.size(); c++)
-					limits[c * 2 + (smaller ^ 1)] = size - companies[c].lots[smaller];
-			}
-
+		if (size == 0) {
+			for (Entry& entry : entries)
+				entry.filled = 0;
+		}
+		else {
+			std::vector<uint64_t> limits = fillLimits();
 			uint64_t left[2] = { size, size };
 			for (const uint32_t i : byArrival()) {
-				const Entry& entry = entries[i];
+				Entry& entry = entries[i];
 				uint64_t& limit = limits[entry.companySide];
-				const uint64_t qty = std::min({ static_cast<uint64_t>(entry.qty), limit, left[entry.side()] });
-				limit -= qty;
-				left[entry.side()] -= qty;
-				result[i] = static_cast<uint32_t>(qty);
+				const uint64_t filled = std::min({ static_cast<uint64_t>(entry.lots), limit, left[entry.side()] });
+				limit -= filled;
+				left[entry.side()] -= filled;
+				entry.filled = static_cast<uint32_t>(filled);
 			}
 		}
-		fills.swap(result);
 		fillsAreValid = true;
+	}
+
+	/// <summary>Finds the filled lots of a single order, without sorting. O(k)</summary>
+	uint32_t filledLots(const Entry& entry) const {
+		if (fillsAreValid)
+			return entry.filled;
+		const uint64_t size = matchedSize();
+		if (size == 0 || entry.lots == 0)
+			return 0;
+		const std::vector<uint64_t> limits = fillLimits();
+		const uint64_t limit = limits[entry.companySide];
+		if (limit == NO_LIMIT)
+			return entry.lots;
+
+		// what the earlier orders of the same side leave
+		std::vector<uint64_t> earlier(limits.size(), 0);
+		for (const Entry& other : entries)
+			if (other.sequence < entry.sequence)
+				earlier[other.companySide] += other.lots;
+		uint64_t taken = 0;
+		for (size_t i = entry.side(); i < earlier.size(); i += 2)
+			taken += std::min(earlier[i], limits[i]);
+		return static_cast<uint32_t>(std::min({ static_cast<uint64_t>(entry.lots),
+			limit - std::min(limit, earlier[entry.companySide]), size - std::min(size, taken) }));
 	}
 
 	/// <summary>
@@ -594,8 +645,8 @@ struct BookData {
 		};
 		std::vector<std::vector<Part>> grouped(companies.size() * 2);
 		for (const uint32_t i : byArrival())
-			if (fills[i] > 0)
-				grouped[entries[i].companySide].push_back(Part{ i, fills[i] });
+			if (entries[i].filled > 0)
+				grouped[entries[i].companySide].push_back(Part{ i, entries[i].filled });
 
 		std::vector<Part> parts[2];
 		uint64_t start[2] = { 0, 0 }, rotation = 0;
@@ -649,7 +700,6 @@ struct BookData {
 	uint64_t largestCompany = 0;   // lots of the company with more lots (both sides)
 	std::vector<Entry> entries;
 	std::vector<Company> companies;
-	std::vector<uint32_t> fills;   // filled lots of each entry, if fillsAreValid
 	bool fillsAreValid = false;
 };
 
@@ -694,11 +744,11 @@ struct alignas(CACHE_LINE) Book {
 		return static_cast<uint32_t>(count - 1);
 	}
 
-	void add(Record* record, uint32_t company, uint32_t side, uint32_t qty, uint64_t sequence) {
-		data.entries.push_back(BookData::Entry{ record, sequence, qty, company * 2 + side });
+	void add(Record* record, uint32_t company, uint32_t side, uint32_t lots, uint32_t filledBefore, uint64_t sequence) {
+		data.entries.push_back(BookData::Entry{ record, sequence, lots, company * 2 + side, filledBefore, 0 });
 		record->bookPosition = static_cast<uint32_t>(data.entries.size() - 1);
-		data.companies[company].lots[side] += qty;
-		data.lots[side] += qty;
+		data.companies[company].lots[side] += lots;
+		data.lots[side] += lots;
 		totalsChanged(company);
 	}
 
@@ -708,8 +758,8 @@ struct alignas(CACHE_LINE) Book {
 		data.entries[position] = data.entries.back();
 		data.entries[position].record->bookPosition = position;
 		data.entries.pop_back();
-		data.companies[entry.company()].lots[entry.side()] -= entry.qty;
-		data.lots[entry.side()] -= entry.qty;
+		data.companies[entry.company()].lots[entry.side()] -= entry.lots;
+		data.lots[entry.side()] -= entry.lots;
 		totalsChanged(entry.company());
 	}
 
@@ -718,6 +768,8 @@ struct alignas(CACHE_LINE) Book {
 		companyTotals.set(company, owner.lots[BUY] + owner.lots[SELL]);
 		data.largestCompany = companyTotals.max();
 		data.fillsAreValid = false;
+		version++;
+		readsOfVersion = 0;
 	}
 
 	/// <summary>Makes the current matched size visible to getMatchingSizeForSecurity().</summary>
@@ -735,6 +787,8 @@ struct alignas(CACHE_LINE) Book {
 	std::vector<std::unique_ptr<const std::string>> companyNames;
 	std::vector<uint64_t> companyHashes;
 	std::vector<uint32_t> companyIndex;   // open addressing: company number + 1, 0 is free
+	uint64_t version = 0;                 // changes with the orders
+	uint32_t readsOfVersion = 0;          // orders whose fills were requested one by one
 	bool touched = false;                 // batch cancels: waiting for publish()
 	Book* nextTouched = nullptr;
 };
@@ -748,7 +802,7 @@ struct alignas(CACHE_LINE) Book {
 /// Locking: add and cancel hold the stripe of the order's identifier from start to end and, inside
 /// it, the mutex of the user or of the book (one at a time). Whoever holds all stripes is alone and
 /// skips those mutexes, which makes batch cancels and listings atomic; therefore, nobody may use a
-/// book or a user without holding a stripe. Only the matched size is read without locks.
+/// book or a user without holding a stripe. Only the matched size and size() are read without locks.
 /// </summary>
 struct OrderCache::Impl {
 
@@ -778,23 +832,24 @@ struct OrderCache::Impl {
 
 	Impl() {
 		std::random_device random;
-		seed = (static_cast<uint64_t>(random()) << 32) ^ random();
+		for (uint64_t* number : { &hashKey.seed, &hashKey.secret })
+			*number = (static_cast<uint64_t>(random()) << 32) ^ random();
 	}
 
-	uint64_t hashOf(const std::string& text) const noexcept { return hashText(text, seed); }
+	uint64_t hashOf(const std::string& text) const noexcept { return hashText(text, hashKey); }
 
 	// high bits, because the low ones choose the position on the stripe's table
 	Stripe& stripeOf(uint64_t hash) noexcept { return stripes[(hash >> 48) & (STRIPES - 1)]; }
 
 	/// <returns>false if the order identifier is already in use</returns>
 	bool add(Order&& order) {
-		const uint32_t side = order.side() == "Sell" ? SELL : BUY;
-		const uint32_t qty = order.qty();
-		std::string id = std::move(order).orderId();
-		std::string companyName = std::move(order).company();
+		const uint32_t side = order.m_side == "Sell" ? SELL : BUY;
+		const uint32_t lots = order.workingQty(), filledBefore = order.filledQty();
+		std::string id = std::move(order.m_orderId);
+		std::string companyName = std::move(order.m_company);
 		const uint64_t hash = hashOf(id);
-		const uint64_t bookHash = hashOf(order.securityId());
-		const uint64_t userHash = hashOf(order.user());
+		const uint64_t bookHash = hashOf(order.m_securityId);
+		const uint64_t userHash = hashOf(order.m_user);
 		const uint64_t companyHash = hashOf(companyName);
 
 		Stripe& stripe = stripeOf(hash);
@@ -804,8 +859,8 @@ struct OrderCache::Impl {
 
 		// everything that may run out of memory comes before (or is undone by) the last step that can fail
 		stripe.ids.reserveOne();
-		Book& book = books.findOrCreate(order.securityId(), bookHash);
-		User& user = users.findOrCreate(order.user(), userHash);
+		Book& book = books.findOrCreate(order.m_securityId, bookHash);
+		User& user = users.findOrCreate(order.m_user, userHash);
 		Record* record = stripe.pool.take();
 		record->id = std::move(id);
 		record->hash = hash;
@@ -821,7 +876,7 @@ struct OrderCache::Impl {
 		try {
 			scoped_lock bookLock(book.mutex);
 			const uint32_t company = book.findOrCreateCompany(companyName, companyHash);
-			book.add(record, company, side, qty, sequence.fetch_add(1, std::memory_order_relaxed));
+			book.add(record, company, side, lots, filledBefore, sequence.fetch_add(1, std::memory_order_relaxed));
 			book.publish();
 		}
 		catch (...) {
@@ -894,7 +949,7 @@ struct OrderCache::Impl {
 			// the last entry replaces the removed one
 			if (entries.size() > PREFETCH_DISTANCE)
 				prefetch(entries[entries.size() - PREFETCH_DISTANCE].record);
-			if (entries[i].qty < minQty) {
+			if (entries[i].qty() < minQty) {
 				i++;
 				continue;
 			}
@@ -957,16 +1012,15 @@ struct OrderCache::Impl {
 		return snapshots;
 	}
 
-	/// <summary>Appends an order. Requires BookData::updateFills().</summary>
-	static void appendOrder(std::vector<Order>& orders, const Book& book, const BookData& data, size_t position,
-		std::string id, const User& user) {
-		const BookData::Entry& entry = data.entries[position];
-		orders.emplace_back(std::move(id), book.name, entry.side() == SELL ? "Sell" : "Buy", entry.qty,
+	/// <summary>Appends an order to a list.</summary>
+	static void appendOrder(std::vector<Order>& orders, const Book& book, const BookData& data,
+		const BookData::Entry& entry, uint32_t filled, std::string id, const User& user) {
+		orders.emplace_back(std::move(id), book.name, entry.side() == SELL ? "Sell" : "Buy", entry.qty(),
 			user.name, *data.companies[entry.company()].name);
-		orders.back().fillLots(data.fills[position]);
+		orders.back().fillLots(entry.filledBefore + filled);
 	}
 
-	uint64_t seed;
+	HashKey hashKey;
 	NameTable<Book> books;
 	NameTable<User> users;
 	Stripe stripes[STRIPES];
@@ -1095,7 +1149,8 @@ std::vector<Order> OrderCache::getAllOrders() const {
 		}
 		Impl::Snapshot& snapshot = *positions[i].snapshot;
 		Impl::Snapshot::Detail& detail = snapshot.details[positions[i].index];
-		Impl::appendOrder(orders, *snapshot.book, snapshot.data, positions[i].index, std::move(detail.id), *detail.user);
+		const BookData::Entry& entry = snapshot.data.entries[positions[i].index];
+		Impl::appendOrder(orders, *snapshot.book, snapshot.data, entry, entry.filled, std::move(detail.id), *detail.user);
 	}
 	return orders;
 }
@@ -1112,17 +1167,42 @@ Order OrderCache::getOrder(const std::string& orderId) const {
 	SHOW_EXECUTION_TIME("get order by id execution time: ");
 
 	const uint64_t hash = _impl->hashOf(orderId);
-	Impl::Stripe& stripe = _impl->stripeOf(hash);
-	scoped_lock lock(stripe.mutex);
-	const Record* record = stripe.ids.find(orderId, hash);
-	if (!record)
+	std::unique_lock<SpinMutex> stripeLock(_impl->stripeOf(hash).mutex);
+	const Record* record = _impl->stripeOf(hash).ids.find(orderId, hash);
+	if (!record) {
+		#ifdef THROW_EXCEPTIONS
+		throw std::range_error("order not found");
+		#else
 		throw std::out_of_range("order not found");
+		#endif
+	}
 
 	Book& book = *record->book;
-	scoped_lock bookLock(book.mutex);
-	book.data.updateFills();
+	const User& user = *record->user;
+	std::unique_lock<SpinMutex> bookLock(book.mutex);
+	const uint32_t position = record->bookPosition;
 	std::vector<Order> result;
-	Impl::appendOrder(result, book, book.data, record->bookPosition, record->id, *record->user);
+	if (book.data.fillsAreValid || ++book.readsOfVersion <= READS_BEFORE_SORTING) {
+		const BookData::Entry& entry = book.data.entries[position];
+		Impl::appendOrder(result, book, book.data, entry, book.data.filledLots(entry), orderId, user);
+		return std::move(result.back());
+	}
+
+	// many orders are being read: finds the fills of all of them, on a copy, not to stop other threads
+	BookData data = book.data;
+	const uint64_t version = book.version;
+	bookLock.unlock();
+	stripeLock.unlock();
+	data.updateFills();
+	Impl::appendOrder(result, book, data, data.entries[position], data.entries[position].filled, orderId, user);
+
+	stripeLock.lock();
+	bookLock.lock();
+	if (book.version == version && !book.data.fillsAreValid) {
+		for (size_t i = 0; i < data.entries.size(); i++)
+			book.data.entries[i].filled = data.entries[i].filled;
+		book.data.fillsAreValid = true;
+	}
 	return std::move(result.back());
 }
 
