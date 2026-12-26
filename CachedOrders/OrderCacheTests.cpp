@@ -62,6 +62,8 @@ namespace memory {
     }
 }
 
+// sanitizers come with their own operators: when both cannot be linked together, CMake defines this
+#ifndef KEEP_LIBRARY_NEW
 void* operator new(std::size_t size) { return memory::allocate(size); }
 void* operator new[](std::size_t size) { return memory::allocate(size); }
 void operator delete(void* block) noexcept { memory::release(block); }
@@ -74,6 +76,7 @@ void operator delete(void* block, std::align_val_t) noexcept { memory::releaseAl
 void operator delete[](void* block, std::align_val_t) noexcept { memory::releaseAligned(block); }
 void operator delete(void* block, std::size_t, std::align_val_t) noexcept { memory::releaseAligned(block); }
 void operator delete[](void* block, std::size_t, std::align_val_t) noexcept { memory::releaseAligned(block); }
+#endif
 
 
 // Independent reference for the expected results: maximum flow (augmenting paths) over
@@ -638,7 +641,9 @@ TEST_F(OrderCacheTest, E8_ExactMatch_GetOrderIsACopy) {
 
 // Test E9: When memory runs out at any point of an add, the cache is as before and still works
 TEST_F(OrderCacheTest, E9_ExactMatch_OutOfMemory) {
-    #if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+    #if defined(KEEP_LIBRARY_NEW)
+    return;   // allocations cannot be made to fail
+    #elif defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
     return;   // moving a std::string allocates on Visual Studio debug builds, and is not allowed to fail
     #endif
     const long before = memory::blocks;
