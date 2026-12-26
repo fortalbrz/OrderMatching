@@ -95,10 +95,10 @@ All methods are thread-safe.
 ### Notes
 
  - The matched size is limited to the largest `unsigned int` (it does not overflow).
- - A duplicated order id is ignored. Any side other than "Sell" is a buy.
+ - Orders with a duplicated id are ignored, and so are orders with a side that is not "Buy" or "Sell" (in any case: "sell" and "SELL" are accepted, and listed as "Sell").
  - If an order is partially filled when it is added, only its working quantity matches. To add orders that were read from a cache to another one, call `resetFills()` on them first.
  - `getOrder()` and `operator[]` return a copy of the order.
- - `setMultiThread()` is kept for source compatibility and has no effect. `setVerbose()` controls the console messages of debug builds (`_DEBUG`).
+ - `setMultiThread()` is deprecated: it is kept for source compatibility and has no effect. `setVerbose()` controls the console messages of debug builds (`_DEBUG`).
 
 
 ## Performance
@@ -130,7 +130,7 @@ The orders are spread over 200 securities. Adds and cancels on the same security
 
 Remark: on this table, "before" uses `std::mutex` in place of `std::shared_timed_mutex`, which does not work reliably under contention on this GCC build.
 
-Reproduce with `runBenchmark`. The numbers depend on the machine and vary between runs.
+Reproduce with `runBenchmark`. The numbers depend on the machine and vary between runs. The 29.19M ops/s on the logo are from an earlier measurement of the last column (8 threads, add + cancel + 8 queries).
 
 
 ## Compilation

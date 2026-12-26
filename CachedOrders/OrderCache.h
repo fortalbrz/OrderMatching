@@ -189,7 +189,7 @@ class Order
   /// </summary>
   /// <param name="ordId">The order identifier.</param>
   /// <param name="secId">The security identifier.</param>
-  /// <param name="side">The side: "Sell", anything else is a buy.</param>
+  /// <param name="side">The side: "Buy" or "Sell", in any case.</param>
   /// <param name="qty">The quantity of lots.</param>
   /// <param name="user">The user.</param>
   /// <param name="company">The company.</param>
@@ -423,7 +423,8 @@ class OrderCache : public OrderCacheInterface
     OrderCache& operator=(const OrderCache&) = delete;
 
     /// <summary>
-    /// Adds the order into current order cache. A duplicated order id is ignored.
+    /// Adds the order into current order cache. Orders with a duplicated id, or with a side that is not
+    /// "Buy" or "Sell" (in any case), are ignored; with THROW_EXCEPTIONS, throws std::invalid_argument.
     /// Only the working quantity matches: use Order::resetFills() to offer again lots that were filled.
     /// Remark: O(log c), c = companies trading the security
     /// </summary>
@@ -509,7 +510,9 @@ class OrderCache : public OrderCacheInterface
     /// <summary>
     /// Kept for source compatibility: the value has no effect, no operation starts threads.
     /// </summary>
+    [[deprecated("has no effect: no operation starts threads")]]
     bool multiThread() const { return _multiThread; }
+    [[deprecated("has no effect: no operation starts threads")]]
     void setMultiThread(const bool& value) { _multiThread = value; }
 
     /// <summary>

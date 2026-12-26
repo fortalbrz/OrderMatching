@@ -758,6 +758,25 @@ TEST_F(OrderCacheTest, E13_OrderTest_TextIsIndependent) {
     ASSERT_EQ(cache.size(), 0u);
 }
 
+// Test E14: The side is accepted in any case; an order with an unknown side is not added
+TEST_F(OrderCacheTest, E14_ExactMatch_SideText) {
+    int id = 0;
+    for (const std::string side : { "Buy", "buy", "BUY", "bUy" })
+        cache.addOrder(Order{std::to_string(id++), "SecId1", side, 10, "User1", "CompanyA"});
+    for (const std::string side : { "Sell", "sell", "SELL", "sElL" })
+        cache.addOrder(Order{std::to_string(id++), "SecId1", side, 10, "User2", "CompanyB"});
+    ASSERT_EQ(cache.size(), 8u);
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 40u);
+    ASSERT_EQ(cache.getOrder("1").side(), "Buy");
+    ASSERT_EQ(cache.getOrder("5").side(), "Sell");
+
+    for (const std::string side : { "", "S", "Sel", "Sells", "Buyy", " Buy", "Short", "Bu\x19" })
+        cache.addOrder(Order{"unknown", "SecId1", side, 10, "User1", "CompanyA"});
+    ASSERT_FALSE(cache.exists("unknown"));
+    ASSERT_EQ(cache.size(), 8u);
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 40u);
+}
+
 // Test T1: Threads adding, cancelling, querying and listing at the same time
 TEST_F(OrderCacheTest, T1_Threads_ConcurrentAddCancelQuery) {
     cache.setVerbose(false);

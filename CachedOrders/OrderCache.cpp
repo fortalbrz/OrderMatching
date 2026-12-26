@@ -106,6 +106,25 @@ constexpr uint32_t READS_BEFORE_SORTING = 16;
 
 enum Side : uint32_t { BUY = 0, SELL = 1 };
 
+/// <summary>
+/// Compares a text with a lower case word (letters only), in any case.
+/// </summary>
+inline bool isWord(const std::string& text, const char* word, size_t size) noexcept {
+	if (text.size() != size)
+		return false;
+	for (size_t i = 0; i < size; i++)
+		if ((text[i] | 0x20) != word[i])   // the only difference between the cases of an ASCII letter
+			return false;
+	return true;
+}
+
+/// <returns>false if the text is not a side</returns>
+inline bool parseSide(const std::string& text, Side& side) noexcept {
+	const bool sell = isWord(text, "sell", 4);
+	side = sell ? SELL : BUY;
+	return sell || isWord(text, "buy", 3);
+}
+
 
 /*----------------------------------------------------------------
     LOCKING
@@ -842,8 +861,7 @@ struct OrderCache::Impl {
 	Stripe& stripeOf(uint64_t hash) noexcept { return stripes[(hash >> 48) & (STRIPES - 1)]; }
 
 	/// <returns>false if the order identifier is already in use</returns>
-	bool add(Order&& order) {
-		const uint32_t side = order.m_side == "Sell" ? SELL : BUY;
+	bool add(Order&& order, Side side) {
 		const uint32_t lots = order.workingQty(), filledBefore = order.filledQty();
 		std::string id = std::move(order.m_orderId);
 		std::string companyName = std::move(order.m_company);
@@ -1044,7 +1062,17 @@ void OrderCache::addOrder(Order order) {
 	SHOW_EXECUTION_TIME("adding order execution time: ");
 	DEBUG_MESSAGE("adding " << order.str());
 
-	if (!_impl->add(std::move(order))) {
+	Side side;
+	if (!parseSide(order.m_side, side)) {
+		DEBUG_MESSAGE("WARNING: unknown side '" << order.m_side << "', order ignored");
+		#ifdef THROW_EXCEPTIONS
+		throw std::invalid_argument("error adding order: the side is not Buy or Sell");
+		#else
+		return;
+		#endif
+	}
+
+	if (!_impl->add(std::move(order), side)) {
 		DEBUG_MESSAGE("WARNING: duplicated order id, order ignored");
 		#ifdef THROW_EXCEPTIONS
 		throw std::invalid_argument("error adding order: duplicated order id");
