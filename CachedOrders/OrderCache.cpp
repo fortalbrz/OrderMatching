@@ -58,6 +58,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "OrderCache.h"
 #include <algorithm>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -92,6 +93,11 @@ constexpr size_t STRIPES = 64;
 
 constexpr size_t CACHE_LINE = 64;
 
+/// <summary>
+/// Loops over orders ask for the memory of the order this many positions ahead.
+/// </summary>
+constexpr size_t PREFETCH_DISTANCE = 8;
+
 enum Side : uint32_t { BUY = 0, SELL = 1 };
 
 
@@ -108,24 +114,57 @@ inline void cpuRelax() noexcept {
 }
 
 /// <summary>
-/// Mutex that retries for a short time before putting the thread to sleep: the protected
-/// sections take less time than a trip to the operating system.
+/// Asks for the cache line in advance: independent cache misses then overlap.
+/// </summary>
+inline void prefetch(const void* address) noexcept {
+	#if defined(__GNUC__) || defined(__clang__)
+	__builtin_prefetch(address);
+	#elif defined(_M_X64) || defined(_M_IX86)
+	_mm_prefetch(static_cast<const char*>(address), _MM_HINT_T0);
+	#else
+	(void)address;
+	#endif
+}
+
+/// <summary>
+/// Mutex for sections shorter than a trip to the operating system. Taking a free one is a single
+/// atomic operation; when it is taken, the thread retries for a short time and then sleeps.
 /// </summary>
 class SpinMutex {
  public:
 	void lock() {
-		for (int attempt = 0; attempt < 64; attempt++) {
-			if (m_mutex.try_lock())
-				return;
+		if (tryLock())
+			return;
+		for (int attempt = 0; attempt < 100; attempt++) {
 			cpuRelax();
+			if (m_state.load(std::memory_order_relaxed) == FREE && tryLock())
+				return;
 		}
-		m_mutex.lock();
+		// from here on it is always taken as CONTENDED, so that unlock() wakes the next sleeper
+		std::unique_lock<std::mutex> guard(m_sleepers);
+		while (m_state.exchange(CONTENDED, std::memory_order_acquire) != FREE)
+			m_released.wait(guard);
 	}
 
-	void unlock() { m_mutex.unlock(); }
+	void unlock() {
+		if (m_state.exchange(FREE, std::memory_order_release) == CONTENDED) {
+			// a thread that saw it taken holds m_sleepers until it is waiting: the wake-up is not lost
+			std::lock_guard<std::mutex> guard(m_sleepers);
+			m_released.notify_one();
+		}
+	}
 
  private:
-	std::mutex m_mutex;
+	enum State : int { FREE, TAKEN, CONTENDED };
+
+	bool tryLock() noexcept {
+		int expected = FREE;
+		return m_state.compare_exchange_strong(expected, TAKEN, std::memory_order_acquire, std::memory_order_relaxed);
+	}
+
+	std::atomic<int> m_state{ FREE };
+	std::mutex m_sleepers;
+	std::condition_variable m_released;
 };
 
 typedef std::lock_guard<SpinMutex> scoped_lock;
@@ -232,7 +271,7 @@ class RecordPool {
 	void grow() {
 		const size_t count = std::min<size_t>(std::max<size_t>(m_total, 16), 1024);
 		m_free.reserve(m_total + count);
-		m_blocks.emplace_back(new Record[count]);
+		m_blocks.push_back(std::unique_ptr<Record[]>(new Record[count]));
 		for (size_t i = count; i-- > 0; )
 			m_free.push_back(&m_blocks.back()[i]);
 		m_total += count;
@@ -343,7 +382,7 @@ class NameTable {
 			return *item;
 		if ((m_items.size() + 1) * 2 > m_current.load(std::memory_order_relaxed)->mask)
 			grow();
-		m_items.emplace_back(new T(name, hash));
+		m_items.push_back(std::unique_ptr<T>(new T(name, hash)));
 		place(*m_current.load(std::memory_order_relaxed), m_items.back().get());
 		return *m_items.back();
 	}
@@ -370,7 +409,7 @@ class NameTable {
 
 	void grow() {
 		const size_t size = m_tables.empty() ? 64 : (m_tables.back()->mask + 1) * 2;
-		m_tables.emplace_back(new Table(size));
+		m_tables.push_back(std::unique_ptr<Table>(new Table(size)));
 		for (const auto& item : m_items)
 			place(*m_tables.back(), item.get());
 		m_current.store(m_tables.back().get(), std::memory_order_release);
@@ -648,7 +687,7 @@ struct alignas(CACHE_LINE) Book {
 		// companyHashes goes last: if memory runs out before it, the leftovers are dropped here
 		companyNames.resize(known);
 		data.companies.resize(known);
-		companyNames.emplace_back(new const std::string(std::move(companyName)));
+		companyNames.push_back(std::unique_ptr<const std::string>(new std::string(std::move(companyName))));
 		data.companies.push_back(BookData::Company{ companyNames.back().get(), { 0, 0 } });
 		companyHashes.push_back(companyHash);
 		companyIndex[i] = static_cast<uint32_t>(count);
@@ -803,6 +842,8 @@ struct OrderCache::Impl {
 		Record* record = stripe.ids.find(id, hash);
 		if (!record)
 			return false;
+		prefetch(&record->book->mutex);
+		prefetch(&record->book->data.entries);
 		record->user->remove(record);
 		{
 			scoped_lock bookLock(record->book->mutex);
@@ -820,7 +861,10 @@ struct OrderCache::Impl {
 			return false;
 		AllStripesLock lock(*this);
 		Book* touched = nullptr;
-		for (Record* record : user->orders) {
+		for (size_t i = 0; i < user->orders.size(); i++) {
+			if (i + PREFETCH_DISTANCE < user->orders.size())
+				prefetch(user->orders[i + PREFETCH_DISTANCE]);
+			Record* record = user->orders[i];
 			Book* book = record->book;
 			book->remove(record);
 			if (!book->touched) {
@@ -847,6 +891,9 @@ struct OrderCache::Impl {
 		AllStripesLock lock(*this);
 		const std::vector<BookData::Entry>& entries = book->data.entries;
 		for (size_t i = 0; i < entries.size(); ) {
+			// the last entry replaces the removed one
+			if (entries.size() > PREFETCH_DISTANCE)
+				prefetch(entries[entries.size() - PREFETCH_DISTANCE].record);
 			if (entries[i].qty < minQty) {
 				i++;
 				continue;
@@ -880,9 +927,14 @@ struct OrderCache::Impl {
 
 		/// <summary>Requires every stripe, or one of them and the mutex of the book.</summary>
 		explicit Snapshot(const Book& source) : book(&source), data(source.data) {
-			details.reserve(data.entries.size());
-			for (const BookData::Entry& entry : data.entries)
-				details.push_back(Detail{ entry.record->id, entry.record->user });
+			const size_t count = data.entries.size();
+			details.reserve(count);
+			for (size_t i = 0; i < count; i++) {
+				if (i + PREFETCH_DISTANCE < count)
+					prefetch(data.entries[i + PREFETCH_DISTANCE].record);
+				const Record* record = data.entries[i].record;
+				details.push_back(Detail{ record->id, record->user });
+			}
 		}
 
 		void appendMatches(std::vector<OrderFill>& result) {
@@ -905,13 +957,13 @@ struct OrderCache::Impl {
 		return snapshots;
 	}
 
-	/// <summary>Requires BookData::updateFills().</summary>
-	static Order makeOrder(const Book& book, const BookData& data, size_t position, std::string id, const User& user) {
+	/// <summary>Appends an order. Requires BookData::updateFills().</summary>
+	static void appendOrder(std::vector<Order>& orders, const Book& book, const BookData& data, size_t position,
+		std::string id, const User& user) {
 		const BookData::Entry& entry = data.entries[position];
-		Order order(std::move(id), book.name, entry.side() == SELL ? "Sell" : "Buy", entry.qty,
+		orders.emplace_back(std::move(id), book.name, entry.side() == SELL ? "Sell" : "Buy", entry.qty,
 			user.name, *data.companies[entry.company()].name);
-		order.fillLots(data.fills[position]);
-		return order;
+		orders.back().fillLots(data.fills[position]);
 	}
 
 	uint64_t seed;
@@ -1020,7 +1072,11 @@ std::vector<Order> OrderCache::getAllOrders() const {
 		Impl::Snapshot* snapshot;
 		size_t index;
 	};
+	size_t count = 0;
+	for (const Impl::Snapshot& snapshot : snapshots)
+		count += snapshot.details.size();
 	std::vector<Position> positions;
+	positions.reserve(count);
 	for (Impl::Snapshot& snapshot : snapshots) {
 		snapshot.data.updateFills();
 		for (size_t i = 0; i < snapshot.details.size(); i++)
@@ -1030,11 +1086,16 @@ std::vector<Order> OrderCache::getAllOrders() const {
 		[](const Position& left, const Position& right) { return left.sequence > right.sequence; });
 
 	std::vector<Order> orders;
-	orders.reserve(positions.size());
-	for (const Position& position : positions) {
-		Impl::Snapshot::Detail& detail = position.snapshot->details[position.index];
-		orders.push_back(Impl::makeOrder(*position.snapshot->book, position.snapshot->data, position.index,
-			std::move(detail.id), *detail.user));
+	orders.reserve(count);
+	for (size_t i = 0; i < count; i++) {
+		if (i + PREFETCH_DISTANCE < count) {
+			const Position& next = positions[i + PREFETCH_DISTANCE];
+			prefetch(&next.snapshot->details[next.index]);
+			prefetch(&next.snapshot->data.entries[next.index]);
+		}
+		Impl::Snapshot& snapshot = *positions[i].snapshot;
+		Impl::Snapshot::Detail& detail = snapshot.details[positions[i].index];
+		Impl::appendOrder(orders, *snapshot.book, snapshot.data, positions[i].index, std::move(detail.id), *detail.user);
 	}
 	return orders;
 }
@@ -1060,7 +1121,9 @@ Order OrderCache::getOrder(const std::string& orderId) const {
 	Book& book = *record->book;
 	scoped_lock bookLock(book.mutex);
 	book.data.updateFills();
-	return Impl::makeOrder(book, book.data, record->bookPosition, record->id, *record->user);
+	std::vector<Order> result;
+	Impl::appendOrder(result, book, book.data, record->bookPosition, record->id, *record->user);
+	return std::move(result.back());
 }
 
 

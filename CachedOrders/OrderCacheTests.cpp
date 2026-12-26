@@ -8,9 +8,51 @@
 #include <atomic>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
+#include <new>
 #include <map>
 #include <set>
 #include <random>
+
+
+// Lets a test make an allocation of the current thread fail, and count the blocks in use.
+namespace memory {
+    static thread_local long failAfter = -1;   // number of allocations until the one that fails, < 0: never
+    static std::atomic<long> blocks{ 0 };
+
+    static void* allocate(std::size_t size) {
+        if (failAfter >= 0 && failAfter-- == 0)
+            throw std::bad_alloc();
+        void* block = std::malloc(size > 0 ? size : 1);
+        if (!block)
+            throw std::bad_alloc();
+        blocks++;
+        return block;
+    }
+
+    static void release(void* block) noexcept {
+        if (block)
+            blocks--;
+        std::free(block);
+    }
+
+    // false if the standard library is a DLL with its own operator new
+    static bool seesLibraryAllocations() {
+        const long before = blocks;
+        const std::string text(1000, 'x');
+        std::ostringstream stream;
+        stream << text;
+        const std::string copy = stream.str();
+        return blocks >= before + 3 && copy == text;
+    }
+}
+
+void* operator new(std::size_t size) { return memory::allocate(size); }
+void* operator new[](std::size_t size) { return memory::allocate(size); }
+void operator delete(void* block) noexcept { memory::release(block); }
+void operator delete[](void* block) noexcept { memory::release(block); }
+void operator delete(void* block, std::size_t) noexcept { memory::release(block); }
+void operator delete[](void* block, std::size_t) noexcept { memory::release(block); }
 
 
 // Independent reference for the expected results: maximum flow (augmenting paths) over
@@ -572,6 +614,51 @@ TEST_F(OrderCacheTest, E8_ExactMatch_GetOrderIsACopy) {
     ASSERT_EQ(order.qty(), 100u);
     ASSERT_THROW(cache.getOrder("1"), std::exception);
 }
+
+// Test E9: When memory runs out at any point of an add, the cache is as before and still works
+TEST_F(OrderCacheTest, E9_ExactMatch_OutOfMemory) {
+    const long before = memory::blocks;
+    {
+        OrderCache book;
+        book.setVerbose(false);
+        book.addOrder(Order{"sell", "SecId1", "Sell", 1000000, "User0", "Company0"});
+        unsigned int matched = 0, failures = 0;
+        // names that do not repeat and are too long to be stored inside a std::string
+        for (int i = 0; i < 400; i++) {
+            const std::string suffix = " with a long identifier " + std::to_string(i);
+            for (long allowed = 0; ; allowed++) {
+                Order order{"Order" + suffix, "SecId1", "Buy", 10, "User" + suffix, "Company" + suffix};
+                Order other{"Other" + suffix, "Sec" + suffix, "Buy", 10, "User" + suffix, "Company" + suffix};
+                memory::failAfter = allowed;
+                bool added = false;
+                try {
+                    if (!book.exists("Order" + suffix))
+                        book.addOrder(std::move(order));
+                    book.addOrder(std::move(other));
+                    added = true;
+                }
+                catch (const std::bad_alloc&) {
+                    failures++;
+                }
+                memory::failAfter = -1;
+                matched = 10 * (i + (book.exists("Order" + suffix) ? 1 : 0));
+                ASSERT_EQ(book.getMatchingSizeForSecurity("SecId1"), matched);
+                ASSERT_EQ(book.size(), 1u + 2 * i + book.exists("Order" + suffix) + book.exists("Other" + suffix));
+                if (added)
+                    break;
+            }
+        }
+        ASSERT_GT(failures, 400u);
+        ASSERT_EQ(book.getAllOrders().size(), 801u);
+        for (int i = 0; i < 400; i++)
+            book.cancelOrdersForUser("User with a long identifier " + std::to_string(i));
+        ASSERT_EQ(book.size(), 1u);
+        ASSERT_EQ(book.getMatchingSizeForSecurity("SecId1"), 0u);
+    }
+    if (memory::seesLibraryAllocations())
+        ASSERT_EQ(memory::blocks, before);
+}
+
 
 // Test T1: Threads adding, cancelling, querying and listing at the same time
 TEST_F(OrderCacheTest, T1_Threads_ConcurrentAddCancelQuery) {

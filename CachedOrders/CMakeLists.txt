@@ -32,6 +32,9 @@ else()
   endif()
 endif()
 
+add_executable(runBenchmark OrderCacheBenchmark.cpp)
+target_link_libraries(runBenchmark PRIVATE ordercache)
+
 include(CTest)
 if(BUILD_TESTING)
   find_package(GTest QUIET)
@@ -50,6 +53,11 @@ if(BUILD_TESTING)
   add_executable(runUnitTests OrderCacheTests.cpp)
   target_compile_definitions(runUnitTests PRIVATE EXTENDED_TESTING)
   target_link_libraries(runUnitTests PRIVATE ordercache GTest::gtest)
+
+  if(MINGW AND NOT ORDERCACHE_SANITIZE)
+    # runs without the compiler's DLLs, and lets the tests replace every operator new
+    target_link_options(runUnitTests PRIVATE -static)
+  endif()
 
   include(GoogleTest)
   gtest_discover_tests(runUnitTests)
