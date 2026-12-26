@@ -5,17 +5,74 @@
 #include <vector>
 #include <algorithm>
 #include <stdexcept>
-#include <list>
-#include <memory>
+#include <atomic>
+#include <climits>
+#include <cstdint>
+#include <map>
+#include <set>
 #include <random>
-#include <cmath>
-#include <algorithm>
-#include <cmath>
-#include <list>
-#include <memory>
-#include <stdexcept>
-#include <string>
-#include <thread>
+
+
+// Independent reference for the expected results: maximum flow (augmenting paths) over
+// individual orders, with an edge from every buy to every sell of another company.
+namespace oracle {
+
+    struct TestOrder {
+        std::string id, sec, side;
+        unsigned int qty;
+        std::string user, company;
+        Order make() const { return Order{ id, sec, side, qty, user, company }; }
+    };
+
+    static unsigned long long maxFlow(const std::vector<TestOrder>& orders) {
+        const size_t n = orders.size(), source = n, sink = n + 1;
+        std::vector<std::vector<unsigned long long>> cap(n + 2, std::vector<unsigned long long>(n + 2, 0));
+        for (size_t i = 0; i < n; i++) {
+            if (orders[i].side == "Sell") {
+                cap[i][sink] = orders[i].qty;
+                continue;
+            }
+            cap[source][i] = orders[i].qty;
+            for (size_t j = 0; j < n; j++)
+                if (orders[j].side == "Sell" && orders[j].company != orders[i].company)
+                    cap[i][j] = orders[i].qty;
+        }
+        unsigned long long total = 0;
+        while (true) {
+            std::vector<size_t> parent(n + 2, SIZE_MAX), queue{ source };
+            parent[source] = source;
+            for (size_t head = 0; head < queue.size() && parent[sink] == SIZE_MAX; head++)
+                for (size_t v = 0; v < n + 2; v++)
+                    if (parent[v] == SIZE_MAX && cap[queue[head]][v] > 0) {
+                        parent[v] = queue[head];
+                        queue.push_back(v);
+                    }
+            if (parent[sink] == SIZE_MAX)
+                return total;
+            unsigned long long flow = ULLONG_MAX;
+            for (size_t v = sink; v != source; v = parent[v])
+                flow = std::min(flow, cap[parent[v]][v]);
+            for (size_t v = sink; v != source; v = parent[v]) {
+                cap[parent[v]][v] -= flow;
+                cap[v][parent[v]] += flow;
+            }
+            total += flow;
+        }
+    }
+
+    static std::vector<TestOrder> bySecurity(const std::vector<TestOrder>& orders, const std::string& sec) {
+        std::vector<TestOrder> result;
+        for (const TestOrder& o : orders)
+            if (o.sec == sec)
+                result.push_back(o);
+        return result;
+    }
+
+    static TestOrder randomOrder(std::mt19937& rnd, const std::string& id) {
+        return TestOrder{ id, "Sec" + std::to_string(rnd() % 3), rnd() % 2 ? "Buy" : "Sell",
+            (unsigned int)(rnd() % 8) * 100, "User" + std::to_string(rnd() % 5), "Company" + std::to_string(rnd() % 4) };
+    }
+}
 
 
 class OrderCacheTest : public ::testing::Test {
@@ -362,48 +419,269 @@ TEST_F(OrderCacheTest, V2_OrderTest_LockIsPerCopy) {
 }
 
 
-#ifdef EXTENDED_TESTING
-
-//  Extended Test 0: Order Sorting (by working lots: used on greedy sorted algorithm)
-TEST_F(OrderCacheTest, X1_ExtendedTest_OrderSortingByWorkingLots) {
-    
-    //
-    // Design test (performance optimization)
-    // 
-	// checks better performance: sorting indexes on std::list vs std::vector
-    //
-    debug::timer_start start;
-
-    const int SIZE = 1000;
-
-    auto cmp = [](const order_ptr& left, const order_ptr& right) {
-        return left->workingQty() > right->workingQty();
-    };
-
-    // fill sample data
-    std::list<Order> data;    
-    order_list orderIndex;
-
-    for (unsigned int i = 0; i < SIZE; i++) {
-        auto order = Order{ std::to_string(i), "SecId1", "Buy", SIZE - i, "User1", "CompanyA" };        
-        data.push_back(order);
-    }
-
-    // index for the orders iterators
-    for (auto it = data.begin(); it != data.end(); it++)         
-        orderIndex.push_back(it);
-              
-    start = debug::TestUtils::tic();
-    std::sort(orderIndex.begin(), orderIndex.end(), cmp);
-    debug::TestUtils::toc(start, "sorting vector of orders ptr");
-    
-    
-    std::string orderId = "3";
-    orderIndex.erase(std::remove_if(orderIndex.begin(), orderIndex.end(), 
-        [&orderId](order_ptr& order) { return order->orderId() == orderId; }));
-        
-    ASSERT_EQ(1,1);
+// Test E1: Cancelled orders no longer count as matched
+TEST_F(OrderCacheTest, E1_ExactMatch_CancelReducesMatch) {
+    cache.addOrder(Order{"1", "SecId1", "Buy", 100, "User1", "CompanyA"});
+    cache.addOrder(Order{"2", "SecId1", "Sell", 100, "User2", "CompanyB"});
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 100u);
+    cache.cancelOrder("1");
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 0u);
+    cache.addOrder(Order{"3", "SecId1", "Buy", 40, "User1", "CompanyC"});
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 40u);
 }
+
+// Test E2: First-come matching pairs C with B and leaves A facing itself (100), the maximum is 200
+TEST_F(OrderCacheTest, E2_ExactMatch_BeatsGreedy) {
+    cache.addOrder(Order{"1", "SecId1", "Sell", 100, "User1", "CompanyB"});
+    cache.addOrder(Order{"2", "SecId1", "Sell", 100, "User2", "CompanyA"});
+    cache.addOrder(Order{"3", "SecId1", "Buy", 100, "User3", "CompanyC"});
+    cache.addOrder(Order{"4", "SecId1", "Buy", 100, "User4", "CompanyA"});
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 200u);
+}
+
+// Test E3: A total that does not fit the return type is capped, and is exact again when it fits
+TEST_F(OrderCacheTest, E3_ExactMatch_LargeTotalsAreCapped) {
+    cache.addOrder(Order{"1", "SecId1", "Buy", 3000000000u, "User1", "CompanyA"});
+    cache.addOrder(Order{"2", "SecId1", "Sell", 3000000000u, "User2", "CompanyB"});
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 3000000000u);
+    cache.addOrder(Order{"3", "SecId1", "Buy", 3000000000u, "User1", "CompanyA"});
+    cache.addOrder(Order{"4", "SecId1", "Sell", 3000000000u, "User2", "CompanyB"});
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), UINT_MAX);
+    cache.cancelOrder("1");
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 3000000000u);
+}
+
+// Test E4: Random adds and cancels of every kind agree with the reference after every step
+TEST_F(OrderCacheTest, E4_ExactMatch_RandomAgainstMaxFlow) {
+    for (unsigned int seed = 0; seed < 150; seed++) {
+        std::mt19937 rnd(seed);
+        OrderCache book;
+        book.setVerbose(false);
+        std::vector<oracle::TestOrder> live;
+        auto removeIf = [&live](auto condition) { live.erase(std::remove_if(live.begin(), live.end(), condition), live.end()); };
+
+        for (int step = 0; step < 60; step++) {
+            const unsigned int action = rnd() % 20;
+            if (action < 14) {
+                live.push_back(oracle::randomOrder(rnd, "Order" + std::to_string(step)));
+                book.addOrder(live.back().make());
+            }
+            else if (action < 18) {
+                const std::string id = "Order" + std::to_string(rnd() % (step + 1));
+                removeIf([&](const oracle::TestOrder& o) { return o.id == id; });
+                book.cancelOrder(id);
+            }
+            else if (action == 18) {
+                const std::string user = "User" + std::to_string(rnd() % 5);
+                removeIf([&](const oracle::TestOrder& o) { return o.user == user; });
+                book.cancelOrdersForUser(user);
+            }
+            else {
+                const std::string sec = "Sec" + std::to_string(rnd() % 3);
+                const unsigned int minQty = (unsigned int)(rnd() % 8) * 100;
+                removeIf([&](const oracle::TestOrder& o) { return o.sec == sec && o.qty >= minQty; });
+                book.cancelOrdersForSecIdWithMinimumQty(sec, minQty);
+            }
+
+            for (const std::string sec : { "Sec0", "Sec1", "Sec2" })
+                ASSERT_EQ(book.getMatchingSizeForSecurity(sec), oracle::maxFlow(oracle::bySecurity(live, sec)))
+                    << "seed " << seed << ", step " << step << ", " << sec;
+
+            const std::vector<Order> all = book.getAllOrders();
+            ASSERT_EQ(book.size(), live.size());
+            ASSERT_EQ(all.size(), live.size());
+            for (size_t i = 0; i < all.size(); i++) {   // newest first
+                const oracle::TestOrder& expected = live[live.size() - 1 - i];
+                ASSERT_EQ(all[i].orderId(), expected.id);
+                ASSERT_EQ(all[i].securityId(), expected.sec);
+                ASSERT_EQ(all[i].side(), expected.side);
+                ASSERT_EQ(all[i].qty(), expected.qty);
+                ASSERT_EQ(all[i].user(), expected.user);
+                ASSERT_EQ(all[i].company(), expected.company);
+            }
+        }
+    }
+}
+
+// Test E5: Duplicated ids are ignored; a cancelled id can be used again
+TEST_F(OrderCacheTest, E5_ExactMatch_DuplicatedAndReusedIds) {
+    cache.addOrder(Order{"1", "SecId1", "Buy", 100, "User1", "CompanyA"});
+    cache.addOrder(Order{"1", "SecId2", "Sell", 700, "User2", "CompanyB"});
+    ASSERT_EQ(cache.size(), 1u);
+    ASSERT_EQ(cache.getOrder("1").qty(), 100u);
+
+    cache.cancelOrder("1");
+    ASSERT_FALSE(cache.exists("1"));
+    cache.addOrder(Order{"1", "SecId2", "Sell", 700, "User2", "CompanyB"});
+    ASSERT_TRUE(cache.exists("1"));
+    ASSERT_EQ(cache.getOrder("1").securityId(), "SecId2");
+    cache.cancelOrdersForUser("User1");
+    ASSERT_EQ(cache.size(), 1u);
+    cache.cancelOrdersForUser("User2");
+    ASSERT_EQ(cache.size(), 0u);
+}
+
+// Test E6: Identifiers of every length work, including empty and very long ones
+TEST_F(OrderCacheTest, E6_ExactMatch_IdentifiersOfAnyLength) {
+    std::vector<std::string> ids;
+    for (size_t length = 0; length <= 70; length++) {
+        ids.push_back(std::string(length, 'x'));
+        for (size_t i = 0; i < length; i++) {   // same length, one different character on each position
+            ids.push_back(std::string(length, 'x'));
+            ids.back()[i] = 'y';
+        }
+    }
+    for (const std::string& id : ids)
+        cache.addOrder(Order{id, "Sec" + id, "Buy", 10, "User" + id, "Company"});
+    ASSERT_EQ(cache.size(), ids.size());
+    cache.addOrder(Order{"counterparty", "Sec", "Sell", 10, "", ""});
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("Sec"), 10u);
+    for (size_t i = 0; i < ids.size(); i++) {
+        ASSERT_TRUE(cache.exists(ids[i]));
+        if (i % 2)
+            cache.cancelOrder(ids[i]);
+        else
+            cache.cancelOrdersForUser("User" + ids[i]);
+        ASSERT_FALSE(cache.exists(ids[i]));
+    }
+    ASSERT_EQ(cache.size(), 1u);
+    cache.cancelOrdersForUser("");
+    ASSERT_EQ(cache.size(), 0u);
+}
+
+// Test E7: Orders without lots are stored, never matched, and cancelled like any other
+TEST_F(OrderCacheTest, E7_ExactMatch_ZeroQuantity) {
+    cache.addOrder(Order{"1", "SecId1", "Buy", 0, "User1", "CompanyA"});
+    cache.addOrder(Order{"2", "SecId1", "Sell", 10, "User2", "CompanyB"});
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 0u);
+    ASSERT_EQ(cache.size(), 2u);
+    cache.cancelOrdersForSecIdWithMinimumQty("SecId1", 1);
+    ASSERT_TRUE(cache.exists("1"));
+    ASSERT_FALSE(cache.exists("2"));
+    cache.cancelOrdersForSecIdWithMinimumQty("SecId1", 0);
+    ASSERT_EQ(cache.size(), 0u);
+}
+
+// Test E8: getOrder() returns a copy that outlives the order; unknown ids are reported
+TEST_F(OrderCacheTest, E8_ExactMatch_GetOrderIsACopy) {
+    cache.addOrder(Order{"1", "SecId1", "Buy", 100, "User1", "CompanyA"});
+    const Order& order = cache.getOrder("1");
+    cache.cancelOrder("1");
+    cache.addOrder(Order{"2", "SecId2", "Sell", 5, "User2", "CompanyB"});
+    ASSERT_EQ(order.orderId(), "1");
+    ASSERT_EQ(order.qty(), 100u);
+    ASSERT_THROW(cache.getOrder("1"), std::exception);
+}
+
+// Test T1: Threads adding, cancelling, querying and listing at the same time
+TEST_F(OrderCacheTest, T1_Threads_ConcurrentAddCancelQuery) {
+    cache.setVerbose(false);
+    const unsigned int threadCount = 6, perThread = 6000;
+    std::vector<std::vector<oracle::TestOrder>> kept(threadCount);
+    std::atomic<bool> stop{ false };
+    std::vector<std::thread> writers, readers;
+
+    for (unsigned int t = 0; t < threadCount; t++)
+        writers.emplace_back([&, t] {
+            std::mt19937 rnd(t);
+            std::vector<oracle::TestOrder>& mine = kept[t];
+            for (unsigned int i = 0; i < perThread; i++) {
+                mine.push_back(oracle::randomOrder(rnd, std::to_string(t) + "-" + std::to_string(i)));
+                cache.addOrder(mine.back().make());
+                if (rnd() % 2) {
+                    const size_t victim = rnd() % mine.size();
+                    cache.cancelOrder(mine[victim].id);
+                    mine.erase(mine.begin() + victim);
+                }
+                if (i % 500 == 0) {   // batch cancels, on orders of this thread only
+                    const std::string own = "own" + std::to_string(t);
+                    for (int k = 0; k < 20; k++)
+                        cache.addOrder(Order{own + std::to_string(k), k % 2 ? own : "Sec0", "Buy", 100, own, "Company0"});
+                    cache.cancelOrdersForSecIdWithMinimumQty(own, 100);
+                    cache.cancelOrdersForUser(own);
+                }
+            }
+        });
+    for (int r = 0; r < 2; r++)
+        readers.emplace_back([&, r] {
+            while (!stop) {
+                cache.getMatchingSizeForSecurity("Sec" + std::to_string(r));
+                cache.exists("0-1");
+                if (r == 0)
+                    cache.getAllOrders();
+                else
+                    cache.getAllOrderMatches();
+            }
+        });
+    for (std::thread& w : writers)
+        w.join();
+    stop = true;
+    for (std::thread& r : readers)
+        r.join();
+
+    // the same orders added by a single thread must give the same totals
+    OrderCache expected;
+    expected.setVerbose(false);
+    std::set<std::string> ids;
+    for (const auto& orders : kept)
+        for (const oracle::TestOrder& o : orders) {
+            expected.addOrder(o.make());
+            ids.insert(o.id);
+        }
+    std::set<std::string> found;
+    for (const Order& o : cache.getAllOrders())
+        found.insert(o.orderId());
+    ASSERT_EQ(found, ids);
+    ASSERT_EQ(cache.size(), ids.size());
+    for (const std::string sec : { "Sec0", "Sec1", "Sec2" })
+        ASSERT_EQ(cache.getMatchingSizeForSecurity(sec), expected.getMatchingSizeForSecurity(sec));
+    for (int u = 0; u < 5; u++)
+        cache.cancelOrdersForUser("User" + std::to_string(u));
+    ASSERT_EQ(cache.size(), 0u);
+}
+
+// Test T2: Nobody sees a batch cancel half done
+TEST_F(OrderCacheTest, T2_Threads_BatchCancelIsAtomic) {
+    cache.setVerbose(false);
+    const unsigned int count = 200;
+    cache.addOrder(Order{"sell", "SecId1", "Sell", 1000000, "User2", "CompanyB"});
+    for (int round = 0; round < 60; round++) {
+        for (unsigned int i = 0; i < count; i++)
+            cache.addOrder(Order{std::to_string(i), "SecId1", "Buy", 10, "User1", "CompanyA"});
+        std::atomic<int> ready{ 0 }, partial{ 0 };
+        std::atomic<bool> stop{ false };
+        std::thread lister([&] {
+            ready++;
+            do {
+                const size_t n = cache.getAllOrders().size();
+                partial += n > 1 && n != count + 1;
+            } while (!stop);
+        });
+        std::thread querier([&] {
+            ready++;
+            do {
+                const unsigned int size = cache.getMatchingSizeForSecurity("SecId1");
+                partial += size != 0 && size != count * 10;
+            } while (!stop);
+        });
+        while (ready < 2)
+            std::this_thread::yield();
+        if (round % 2)
+            cache.cancelOrdersForUser("User1");
+        else {
+            cache.cancelOrdersForSecIdWithMinimumQty("SecId1", 0);
+            cache.addOrder(Order{"sell", "SecId1", "Sell", 1000000, "User2", "CompanyB"});
+        }
+        stop = true;
+        lister.join();
+        querier.join();
+        ASSERT_EQ(partial, 0) << "round " << round;
+        ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 0u);
+    }
+}
+
+
+#ifdef EXTENDED_TESTING
 
 // Extended Test 1:  multithread std::cout (C++17 implementation)
 TEST_F(OrderCacheTest, X1_ExtensionsTest_MultithreadCout) {
@@ -465,8 +743,9 @@ TEST_F(OrderCacheTest, X2_ExtensionsTest_OrderMembers) {
     int counter = 10;
     std::vector<std::thread> threads;
     for (int i = 0; i < 10; i++) {
-        threads.push_back(std::thread([&counter](const int& threadId, Order* order) {
-			order->lock();
+        threads.push_back(std::thread([&counter]([[maybe_unused]] int threadId, Order* order) {
+			while (!order->lock())
+                std::this_thread::yield();
             
             counter--;
             order->fillLots(1);
@@ -475,9 +754,8 @@ TEST_F(OrderCacheTest, X2_ExtensionsTest_OrderMembers) {
             utils::osyncstream() << "thread: " << threadId << ", working orders: " << order->workingQty() << ", sequential: " << counter << "\n";
             #endif
             
-            if (order->workingQty() != counter)
-                throw std::range_error("order locks failed");
-			
+            EXPECT_EQ(order->workingQty(), (unsigned int)counter) << "order locks failed";
+
             order->unlock();
         }, i, &order));
     }
@@ -515,156 +793,28 @@ TEST_F(OrderCacheTest, X3_ExtensionsTest_IndexedAccess) {
     ASSERT_EQ(order.user(), "User1");
 }
 
-// Extended Test 4:  order matching
-TEST_F(OrderCacheTest, X4_ExtensionsTest_OrderMatching) {
-    // number of orders
-    unsigned int size = 100;
-
-    // fills data
+// Extended Test 4:  user with orders on many securities, with thousands of other orders around
+TEST_F(OrderCacheTest, X4_ExtensionsTest_CancelManyOrders) {
     cache.setVerbose(false);
-    for (unsigned int i = 0; i < size; i++) {
-        auto order = Order{ std::to_string(i), "SecId1", "Buy", i, "User1", "CompanyA" };
-        cache.addOrder(order);
-    }
-    cache.setVerbose(true);
-
-    auto start = debug::TestUtils::tic();
-    // indexed access
-    Order order = cache["5"];
-
-    auto indexElapsedTime = debug::TestUtils::toc(start, "random access time: ");
-
-    ASSERT_EQ(order.qty(), 5);
-    ASSERT_EQ(order.user(), "User1");
-
-	// sequential search time (comparison purposes)
-    auto orders = cache.getAllOrders();
-    start = debug::TestUtils::tic();
-    auto _ = std::find_if(orders.begin(), orders.end(),
-        [](const Order& ord) { 
-            return ord.orderId() == "5";
-        });
-	auto sequentialElapsedTime = debug::TestUtils::toc(start, "sequential order search time: ");
-    if (sequentialElapsedTime > 1 &&  indexElapsedTime > 1)
-        ASSERT_GE(sequentialElapsedTime, indexElapsedTime);    
-}
-
-
-
-// Extended Test 5: Multithread x Single threaded order matching
-TEST_F(OrderCacheTest, X5_PerformanceTest_MultithreadOrderMatch) {
-    // test vector size
-    unsigned int nthreads = std::thread::hardware_concurrency();
-    unsigned int size = nthreads * 64;
-
-    // generates random positions
-    std::random_device rnd_device;
-    std::mt19937 mersenne_engine{ rnd_device() };  
-    std::uniform_int_distribution<int> dist{ -100, 100 };
-
-    auto generateRandom = [&dist, &mersenne_engine]() { 
-        int value = dist(mersenne_engine);
-        return value == 0 ? 1 : value; 
-    };
-
-    std::vector<int> positions(size);
-    std::generate(positions.begin(), positions.end(), generateRandom);
-        
-    // fills sample data
-    auto fill = [&](OrderCache& cached) {
-        for (unsigned int i = 0; i < size; i++) {
-            auto order = Order{ std::to_string(i), "SecId1", 
-                positions[i] > 0 ? "Buy" : "Sell", 
-                (unsigned int)std::abs(positions[i]), "User1", "CompanyA"};
-            cached.addOrder(order);
-        }
-    };
-
-    OrderCache singleThreadCache;
-    singleThreadCache.setVerbose(false);
-    singleThreadCache.setMultiThread(false);
-    fill(singleThreadCache);
-    ASSERT_EQ(singleThreadCache.size(), size);
-
-    OrderCache multiThreadCache;
-    multiThreadCache.setVerbose(false);
-    multiThreadCache.setMultiThread(false);
-    fill(multiThreadCache);
-    ASSERT_EQ(multiThreadCache.size(), size);
-
-    debug::timer_start start;
-    utils::osyncstream out;
-	    
-    //
-	// evaluates time for sequential orders matching (for comparison purposes)
-    //    
-    start = debug::TestUtils::tic();
-    auto sequential = singleThreadCache.getMatchingSizeForSecurity("SecId1");
-    debug::TestUtils::toc(out, start, "sequential order matching time: ");
-        
-    //
-    // evaluates time for multithreading orders cancellation (for comparison purposes)
-    //    
-    start = debug::TestUtils::tic();
-    auto parallel = multiThreadCache.getMatchingSizeForSecurity("SecId1");
-    debug::TestUtils::toc(out, start, "parallel order  matching time: ");
-
-    ASSERT_GE(sequential, parallel);
-}
-
-// Extended Test 6: Multithread x Single threaded order deleting
-TEST_F(OrderCacheTest, X6_PerformanceTest_MultithreadCancel) {
-
-    unsigned int nthreads = std::thread::hardware_concurrency();
-    unsigned int size = nthreads * DELETE_CHUNK_SIZE;
-    cache.setVerbose(false);
-
-    debug::timer_start start;
-    utils::osyncstream out;
-
-    auto fill = [&]() {
-
-        for (unsigned int i = 0; i < size; i++) {
-            auto order = Order{ std::to_string(i), "SecId1", "Buy", size - i, "User1", "CompanyA" };
-            cache.addOrder(order);
-        }
-    };
-
-    //
-    // evaluates time for sequential orders cancellation (for comparison purposes)
-    //    
-    fill();
-    ASSERT_EQ(cache.size(), size);
-
-    // cancel orders (single threading)
-    cache.setMultiThread(false);
-
-    start = debug::TestUtils::tic();
+    const unsigned int count = 20000;
+    for (unsigned int i = 0; i < count; i++)
+        cache.addOrder(Order{ std::to_string(i), "SecId" + std::to_string(i % 500), i % 3 ? "Buy" : "Sell", 1 + i % 50,
+            "User" + std::to_string(i % 4), "Company" + std::to_string(i % 77) });
     cache.cancelOrdersForUser("User1");
-    debug::TestUtils::toc(out, start, "sequential order cancel time: ");
-    ASSERT_EQ(cache.size(), 0);
-
-    //
-    // evaluates time for multithreading orders cancellation (for comparison purposes)
-    //    
-    fill();
-    ASSERT_EQ(cache.size(), size);
-
-    // cancel orders (multithreading)
-    cache.setMultiThread(true);
-
-    start = debug::TestUtils::tic();
-    cache.cancelOrdersForUser("User1");
-    debug::TestUtils::toc(out, start, "parallel order cancel time: ");
-    ASSERT_EQ(cache.size(), 0);
-
-    cache.setVerbose(true);
+    ASSERT_EQ(cache.size(), count - count / 4);
+    for (const Order& order : cache.getAllOrders())
+        ASSERT_NE(order.user(), "User1");
+    for (unsigned int i = 0; i < 500; i++)
+        cache.cancelOrdersForSecIdWithMinimumQty("SecId" + std::to_string(i), 26);
+    for (const Order& order : cache.getAllOrders())
+        ASSERT_LT(order.qty(), 26u);
+    for (unsigned int i = 0; i < count; i++)
+        cache.cancelOrder(std::to_string(i));
+    ASSERT_EQ(cache.size(), 0u);
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId7"), 0u);
 }
 
-
-#ifdef EXTENDED_INTERFACE
-
-// Extended Test 11: Get
+// Extended Test 11: matched pairs
 TEST_F(OrderCacheTest, X11_ExtendedTest_GetAllOrderMatches) {
 
     cache.addOrder(Order{ "1", "SecId1", "Buy", 10000, "User1", "CompanyA" });
@@ -676,8 +826,6 @@ TEST_F(OrderCacheTest, X11_ExtendedTest_GetAllOrderMatches) {
     auto orders = cache.getAllOrderMatches();    
     ASSERT_EQ(orders.size(), 4);
 }
-
-#endif // EXTENDED_INTERFACE
 
 #endif // EXTENDED_TESTING
 

@@ -1,69 +1,33 @@
 /*
-Implementation for a simple "exchange-like" cached order matcher, as described on README.txt
+Implementation for a simple "exchange-like" cached order matcher, as described on Readme.md
 
 May 24th, 2024
 
 
 Compilation flags:
-	#define USE_CACHED_MATCHING_AT_ADD_ORDER       - uses the order matching at insertion time (see description bellow)
-	#define EXTENDED_INTERFACE                     - enables extended interfaces for gets orders matched pairs (see description bellow)
-	#define THROW_EXCEPTIONS                       - enables the validation of methods parameters throwing exceptions (DO NOT USE THIS with the unit tests)
-	#define EXTENDED_TESTING                       - runs aditional unit tests
-	#define SHOW_EXECUTION_TIMES                   - shows execution times on console (debug only)
-	#define _DEBUG                                 - enables debug messages on console (automatically defined on Visual Studio IDE when selecting "Debug/Release" configuration)
-	#define _CRT_SECURE_NO_WARNINGS                - disables some warnings on Visual Studio IDE
+    #define THROW_EXCEPTIONS                       - enables the validation of methods parameters throwing exceptions (DO NOT USE THIS with the unit tests)
+    #define EXTENDED_TESTING                       - runs aditional unit tests
+    #define SHOW_EXECUTION_TIMES                   - shows execution times on console
+    #define _DEBUG                                 - enables debug messages on console (automatically defined on Visual Studio IDE when selecting "Debug/Release" configuration)
+    #define _CRT_SECURE_NO_WARNINGS                - disables some warnings on Visual Studio IDE
 
 
-This code finds matching buy and sell orders in call auctionss, NOT taking into account order price (only the volume,
-i.e., quantity of lots) or any financial related criteria (e.g. the number of transactions, filled quantities, moneyness, etc).
-This scenario can be understood as and exchanged that only accepts "market orders" (i.e. at current market price, no stops or limits, etc).
+This code finds the quantity of lots that can trade between buy and sell orders in call auctions, NOT taking into account
+order price (only the volume, i.e., quantity of lots) or any financial related criteria (e.g. the number of transactions,
+moneyness, etc). This scenario can be understood as and exchanged that only accepts "market orders" (i.e. at current market
+price, no stops or limits, etc). Notice that specifing different criteria, a different algorithmical approach should be used.
 
-Notice that specifing different criteria, a different algorithmical approach should be used.
+A company does not trade with itself. See Readme.md for the algorithm.
 
-Assuming only the time execution as the only criteria, this follow O(n) "Unsorted Greedy" order pair matching (Algorithm 1, page 31)
-as described in Jonsou, V. and Steen, A. (2023) (available at <https://www.diva-portal.org/smash/get/diva2:1765801/FULLTEXT01.pdf>,
-see file at "./docs/paper.pdf").
-
-The algorithm was adapted to multithreading (with locking at order filling level)
-
-There are also, two main available approaches for order matching:
-	- searches for matches at "getMatchingSizeForSecurity()" (multithread), case USE_CACHED_MATCHING_AT_ADD_ORDER is NOT defined
-	- searches for matches at "addOrder()", case macro USE_CACHED_MATCHING_AT_ADD_ORDER is defined
-
-On second approach, the matches values are found at insertion time ("addOrder") are stored in cached.
-Threrefore there is no computational effort on calling the critical method "getMatchingSizeForSecurity()"
-(that works as a simple read-only property, i.e., O(1))
-
-
-Remark: this is not a optimal code, just a C++17 exercise under the proposed problem (see discursion above).
-
-
-Remark: notes on "order" data structure:
-
-The problem interface expects a orders vector at "getAllOrders()"
-There is  design trade-off between:
-  - vector access interface on "getAllOrders()" (with O(1) using a internal vector state variable)
-  - batch removal of orders on "cancelOrdersForUser()" and "cancelOrdersForSecIdWithMinimumQty()" interfaces
-
-Current implementation uses a internal list of orders data structure in order to remove items
-with O(1), and therefore the batch orders removal methods (above) can be O(n), otherwise they will be O(n.m).
-The trade-off is that the current "getAllOrders()" method is O(n) instead of O(1) as expected.
-
-
-Remark: getters and setters
-
-There are two class properties defined only for testing purposes / performance comparision:
-   - multiThread() / setMultiThread(): enable/disable multi-thread support
-   - verbose() / setVerbose(): enable/disable full verbosity on debug mode (_DEBUG)
-
+Remark: project was keept on 2 files only for sending/testing easyness
 
 
 Jorge Albuquerque, Ph.D
-	- https://www.linkedin.com/in/jorgealbuquerque/
-	- book call: https://bit.ly/bookjorge
-	- teams: https://bit.ly/chat_jorge_teams
-	- whatsapp: https://bit.ly/wa_jorge
-	- jorgealbuquerque@gmail.com
+    - https://www.linkedin.com/in/jorgealbuquerque/
+    - book call: https://bit.ly/bookjorge
+    - teams: https://bit.ly/chat_jorge_teams
+    - whatsapp: https://bit.ly/wa_jorge
+    - jorgealbuquerque@gmail.com
 
 
 Copyright (c) 2024, Jorge Albuquerque (jorgealbuquerque@gmail.com)
@@ -92,917 +56,853 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #include "OrderCache.h"
-#include <string>
-#include <vector>
-#include <utility>
-#include <memory>
-#include <unordered_set>
-#include <shared_mutex>
-#ifdef THROW_EXCEPTIONS
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <cstring>
+#include <random>
 #include <stdexcept>
-#endif
-#include <mutex>
 #include <thread>
-#include <type_traits>
+
+#if defined(_M_X64) || defined(_M_IX86)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+
+#ifdef _DEBUG
+#define DEBUG_MESSAGE(text) do { if (_verbose) utils::osyncstream() << text << '\n'; } while (false)
+#else
+#define DEBUG_MESSAGE(text) do { } while (false)
+#endif
+
+#ifdef SHOW_EXECUTION_TIMES
+#define SHOW_EXECUTION_TIME(name) const debug::ScopedTimer scopedTimer(name)
+#else
+#define SHOW_EXECUTION_TIME(name) do { } while (false)
+#endif
+
+
+namespace {
+
+/// <summary>
+/// Number of independent locks over the order identifiers (power of 2).
+/// </summary>
+constexpr size_t STRIPES = 64;
+
+constexpr size_t CACHE_LINE = 64;
+
+enum Side : uint32_t { BUY = 0, SELL = 1 };
+
+
+/*----------------------------------------------------------------
+    LOCKING
+ ----------------------------------------------------------------*/
+
+inline void cpuRelax() noexcept {
+	#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+	_mm_pause();
+	#else
+	std::this_thread::yield();
+	#endif
+}
+
+/// <summary>
+/// Mutex that retries for a short time before putting the thread to sleep: the protected
+/// sections take less time than a trip to the operating system.
+/// </summary>
+class SpinMutex {
+ public:
+	void lock() {
+		for (int attempt = 0; attempt < 64; attempt++) {
+			if (m_mutex.try_lock())
+				return;
+			cpuRelax();
+		}
+		m_mutex.lock();
+	}
+
+	void unlock() { m_mutex.unlock(); }
+
+ private:
+	std::mutex m_mutex;
+};
+
+typedef std::lock_guard<SpinMutex> scoped_lock;
+
+
+/*----------------------------------------------------------------
+    HASHING
+ ----------------------------------------------------------------*/
+
+/// <summary>
+/// Multiplies to 128 bits and folds the halves.
+/// </summary>
+inline uint64_t mix(uint64_t a, uint64_t b) noexcept {
+	#if defined(__SIZEOF_INT128__)
+	__extension__ typedef unsigned __int128 uint128;
+	const uint128 r = static_cast<uint128>(a) * b;
+	return static_cast<uint64_t>(r) ^ static_cast<uint64_t>(r >> 64);
+	#elif defined(_M_X64)
+	uint64_t high;
+	const uint64_t low = _umul128(a, b, &high);
+	return low ^ high;
+	#else
+	const uint64_t al = static_cast<uint32_t>(a), ah = a >> 32, bl = static_cast<uint32_t>(b), bh = b >> 32;
+	const uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+	const uint64_t middle = (ll >> 32) + static_cast<uint32_t>(lh) + static_cast<uint32_t>(hl);
+	const uint64_t low = (middle << 32) | static_cast<uint32_t>(ll);
+	const uint64_t high = hh + (lh >> 32) + (hl >> 32) + (middle >> 32);
+	return low ^ high;
+	#endif
+}
+
+inline uint64_t read64(const char* p) noexcept { uint64_t v; std::memcpy(&v, p, 8); return v; }
+inline uint64_t read32(const char* p) noexcept { uint32_t v; std::memcpy(&v, p, 4); return v; }
+
+/// <summary>
+/// Text hash on the wyhash construction. The seed is random, so that whoever picks the
+/// identifiers cannot easily make them collide.
+/// </summary>
+inline uint64_t hashText(const std::string& text, uint64_t seed) noexcept {
+	constexpr uint64_t K0 = 0xa0761d6478bd642full, K1 = 0xe7037ed1a0b428dbull;
+	const char* p = text.data();
+	const size_t size = text.size();
+	size_t left = size;
+	uint64_t a = 0, b = 0;
+
+	seed ^= K0;
+	for (; left > 16; left -= 16, p += 16)
+		seed = mix(read64(p) ^ K1, read64(p + 8) ^ seed);
+
+	if (left >= 8) {
+		a = read64(p);
+		b = read64(p + left - 8);
+	}
+	else if (left >= 4) {
+		a = read32(p);
+		b = read32(p + left - 4);
+	}
+	else if (left > 0) {
+		a = (static_cast<uint64_t>(static_cast<unsigned char>(p[0])) << 16)
+			| (static_cast<uint64_t>(static_cast<unsigned char>(p[left >> 1])) << 8)
+			| static_cast<unsigned char>(p[left - 1]);
+	}
+	return mix(K1 ^ size, mix(a ^ K1, b ^ seed));
+}
+
+
+/*----------------------------------------------------------------
+    ORDER STORAGE
+ ----------------------------------------------------------------*/
+
+struct Book;
+struct User;
+
+/// <summary>
+/// A stored order: one cache line on 64 bits platforms. The address never changes.
+/// Its quantity, side and company are in the security's book.
+/// </summary>
+struct alignas(CACHE_LINE) Record {
+	std::string id;
+	uint64_t hash = 0;
+	Book* book = nullptr;
+	User* user = nullptr;
+	uint32_t bookPosition = 0;   // on Book::entries, protected by the book's mutex
+	uint32_t userPosition = 0;   // on User::orders, protected by the user's mutex
+};
+
+/// <summary>
+/// Allocates records in blocks and recycles them.
+/// </summary>
+class RecordPool {
+ public:
+	Record* take() {
+		if (m_free.empty())
+			grow();
+		Record* record = m_free.back();
+		m_free.pop_back();
+		return record;
+	}
+
+	// never allocates: grow() reserves room for every record
+	void give(Record* record) noexcept { m_free.push_back(record); }
+
+ private:
+	void grow() {
+		const size_t count = std::min<size_t>(std::max<size_t>(m_total, 16), 1024);
+		m_free.reserve(m_total + count);
+		m_blocks.emplace_back(new Record[count]);
+		for (size_t i = count; i-- > 0; )
+			m_free.push_back(&m_blocks.back()[i]);
+		m_total += count;
+	}
+
+	std::vector<std::unique_ptr<Record[]>> m_blocks;
+	std::vector<Record*> m_free;
+	size_t m_total = 0;
+};
+
+/// <summary>
+/// Order identifier => record. Open addressing with linear probing; erasing closes the gap,
+/// so the table does not degrade as orders come and go.
+/// </summary>
+class IdTable {
+ public:
+	Record* find(const std::string& id, uint64_t hash) const noexcept {
+		if (m_slots.empty())
+			return nullptr;
+		for (size_t i = hash & m_mask; m_slots[i].record; i = (i + 1) & m_mask)
+			if (m_slots[i].hash == hash && m_slots[i].record->id == id)
+				return m_slots[i].record;
+		return nullptr;
+	}
+
+	/// <summary>Makes room for one more record, insert() then cannot fail.</summary>
+	void reserveOne() {
+		if ((m_count + 1) * 3 <= m_slots.size() * 2)
+			return;
+		std::vector<Slot> old(std::max<size_t>(m_slots.size() * 2, 16));
+		old.swap(m_slots);
+		m_mask = m_slots.size() - 1;
+		for (const Slot& slot : old)
+			if (slot.record)
+				place(slot);
+	}
+
+	void insert(Record* record) noexcept {
+		place(Slot{ record->hash, record });
+		m_count++;
+	}
+
+	void erase(const Record* record) noexcept {
+		size_t gap = record->hash & m_mask;
+		while (m_slots[gap].record != record)
+			gap = (gap + 1) & m_mask;
+		// moves back the next records that would become unreachable
+		for (size_t i = (gap + 1) & m_mask; m_slots[i].record; i = (i + 1) & m_mask) {
+			const size_t home = m_slots[i].hash & m_mask;
+			if (((i - home) & m_mask) >= ((i - gap) & m_mask)) {
+				m_slots[gap] = m_slots[i];
+				gap = i;
+			}
+		}
+		m_slots[gap].record = nullptr;
+		m_count--;
+	}
+
+	size_t size() const noexcept { return m_count; }
+
+ private:
+	struct Slot {
+		uint64_t hash = 0;
+		Record* record = nullptr;
+	};
+
+	void place(const Slot& slot) noexcept {
+		size_t i = slot.hash & m_mask;
+		while (m_slots[i].record)
+			i = (i + 1) & m_mask;
+		m_slots[i] = slot;
+	}
+
+	std::vector<Slot> m_slots;
+	size_t m_mask = 0;
+	size_t m_count = 0;
+};
+
+
+/*----------------------------------------------------------------
+    SECURITIES AND USERS
+ ----------------------------------------------------------------*/
+
+/// <summary>
+/// Name => item, for items that are created on first use and live as long as the cache.
+/// find() takes no lock and never waits: slots are only ever filled, and a table that was
+/// replaced by a larger one is kept for the readers that may still be on it.
+/// </summary>
+template <typename T>
+class NameTable {
+ public:
+	NameTable() { grow(); }
+
+	T* find(const std::string& name, uint64_t hash) const noexcept {
+		const Table& table = *m_current.load(std::memory_order_acquire);
+		for (size_t i = hash & table.mask; ; i = (i + 1) & table.mask) {
+			T* item = table.slots[i].load(std::memory_order_acquire);
+			if (!item || (item->hash == hash && item->name == name))
+				return item;
+		}
+	}
+
+	T& findOrCreate(const std::string& name, uint64_t hash) {
+		if (T* item = find(name, hash))
+			return *item;
+		scoped_lock lock(m_mutex);
+		if (T* item = find(name, hash))
+			return *item;
+		if ((m_items.size() + 1) * 2 > m_current.load(std::memory_order_relaxed)->mask)
+			grow();
+		m_items.emplace_back(new T(name, hash));
+		place(*m_current.load(std::memory_order_relaxed), m_items.back().get());
+		return *m_items.back();
+	}
+
+	/// <summary>Every item. The caller must keep findOrCreate() from running.</summary>
+	const std::vector<std::unique_ptr<T>>& items() const noexcept { return m_items; }
+
+ private:
+	struct Table {
+		explicit Table(size_t size) : mask(size - 1), slots(new std::atomic<T*>[size]) {
+			for (size_t i = 0; i < size; i++)
+				slots[i].store(nullptr, std::memory_order_relaxed);
+		}
+		const size_t mask;
+		const std::unique_ptr<std::atomic<T*>[]> slots;
+	};
+
+	static void place(Table& table, T* item) noexcept {
+		size_t i = item->hash & table.mask;
+		while (table.slots[i].load(std::memory_order_relaxed))
+			i = (i + 1) & table.mask;
+		table.slots[i].store(item, std::memory_order_release);
+	}
+
+	void grow() {
+		const size_t size = m_tables.empty() ? 64 : (m_tables.back()->mask + 1) * 2;
+		m_tables.emplace_back(new Table(size));
+		for (const auto& item : m_items)
+			place(*m_tables.back(), item.get());
+		m_current.store(m_tables.back().get(), std::memory_order_release);
+	}
+
+	std::atomic<Table*> m_current{ nullptr };
+	std::vector<std::unique_ptr<Table>> m_tables;
+	std::vector<std::unique_ptr<T>> m_items;
+	SpinMutex m_mutex;
+};
+
+/// <summary>
+/// A user and their orders, in no particular order.
+/// </summary>
+struct alignas(CACHE_LINE) User {
+	User(const std::string& userName, uint64_t nameHash) : name(userName), hash(nameHash) { }
+
+	void add(Record* record) {
+		scoped_lock lock(mutex);
+		orders.push_back(record);
+		record->userPosition = static_cast<uint32_t>(orders.size() - 1);
+	}
+
+	void remove(const Record* record) noexcept {
+		scoped_lock lock(mutex);
+		Record* last = orders.back();
+		orders[record->userPosition] = last;
+		last->userPosition = record->userPosition;
+		orders.pop_back();
+	}
+
+	const std::string name;
+	const uint64_t hash;
+	SpinMutex mutex;
+	std::vector<Record*> orders;
+};
+
+/// <summary>
+/// Maximum of a list of values, updated in O(log n) when one of them changes.
+/// </summary>
+class MaxTree {
+ public:
+	uint64_t max() const noexcept { return m_nodes[1]; }
+
+	void reserve(size_t count) {
+		if (count <= m_leaves)
+			return;
+		const size_t leaves = m_leaves * 2;
+		std::vector<uint64_t> nodes(leaves * 2, 0);
+		std::copy(m_nodes.begin() + m_leaves, m_nodes.end(), nodes.begin() + leaves);
+		for (size_t i = leaves - 1; i > 0; i--)
+			nodes[i] = std::max(nodes[i * 2], nodes[i * 2 + 1]);
+		m_nodes.swap(nodes);
+		m_leaves = leaves;
+	}
+
+	void set(size_t index, uint64_t value) noexcept {
+		size_t i = index + m_leaves;
+		m_nodes[i] = value;
+		while (i > 1) {
+			i /= 2;
+			const uint64_t largest = std::max(m_nodes[i * 2], m_nodes[i * 2 + 1]);
+			if (m_nodes[i] == largest)
+				break;
+			m_nodes[i] = largest;
+		}
+	}
+
+ private:
+	size_t m_leaves = 8;
+	std::vector<uint64_t> m_nodes = std::vector<uint64_t>(16, 0);   // 1: root, children of i: 2i and 2i + 1
+};
+
+/// <summary>
+/// The orders of a security and their totals.
+///
+/// The matched size is the largest quantity that can trade when no company trades with itself.
+/// With B and S the lots to buy and to sell, and t(c) the lots of company c on both sides, by
+/// the max-flow/min-cut theorem it is:
+///
+///     min(B, S, B + S - max t(c))
+///
+/// therefore it is kept up to date from totals, without looking for counterparties.
+/// </summary>
+struct alignas(CACHE_LINE) Book {
+
+	struct Entry {
+		Record* record;
+		uint64_t sequence;      // arrival order
+		uint32_t qty;
+		uint32_t companySide;   // company * 2 + side
+
+		uint32_t side() const noexcept { return companySide & 1; }
+		uint32_t company() const noexcept { return companySide >> 1; }
+	};
+
+	struct Company {
+		std::string name;
+		uint64_t hash;
+		uint64_t lots[2];
+	};
+
+	struct Match {
+		const Entry* buy;
+		const Entry* sell;
+		uint32_t qty;
+	};
+
+	Book(const std::string& securityId, uint64_t nameHash) : name(securityId), hash(nameHash), companyIndex(16, 0) { }
+
+	uint32_t findOrCreateCompany(std::string& companyName, uint64_t companyHash) {
+		size_t mask = companyIndex.size() - 1;
+		size_t i = companyHash & mask;
+		for (; companyIndex[i]; i = (i + 1) & mask) {
+			const Company& company = companies[companyIndex[i] - 1];
+			if (company.hash == companyHash && company.name == companyName)
+				return companyIndex[i] - 1;
+		}
+
+		const size_t count = companies.size() + 1;
+		companyTotals.reserve(count);
+		if (count * 2 > companyIndex.size()) {
+			std::vector<uint32_t> index(companyIndex.size() * 2, 0);
+			mask = index.size() - 1;
+			for (size_t c = 0; c < companies.size(); c++) {
+				size_t k = companies[c].hash & mask;
+				while (index[k])
+					k = (k + 1) & mask;
+				index[k] = static_cast<uint32_t>(c + 1);
+			}
+			companyIndex.swap(index);
+			for (i = companyHash & mask; companyIndex[i]; )
+				i = (i + 1) & mask;
+		}
+		companies.push_back(Company{ std::move(companyName), companyHash, { 0, 0 } });
+		companyIndex[i] = static_cast<uint32_t>(count);
+		return static_cast<uint32_t>(count - 1);
+	}
+
+	void add(Record* record, uint32_t company, uint32_t side, uint32_t qty, uint64_t sequence) {
+		entries.push_back(Entry{ record, sequence, qty, company * 2 + side });
+		record->bookPosition = static_cast<uint32_t>(entries.size() - 1);
+		Company& owner = companies[company];
+		owner.lots[side] += qty;
+		lots[side] += qty;
+		companyTotals.set(company, owner.lots[BUY] + owner.lots[SELL]);
+		fillsAreValid = false;
+	}
+
+	void remove(const Record* record) noexcept {
+		const uint32_t position = record->bookPosition;
+		const Entry entry = entries[position];
+		entries[position] = entries.back();
+		entries[position].record->bookPosition = position;
+		entries.pop_back();
+		Company& owner = companies[entry.company()];
+		owner.lots[entry.side()] -= entry.qty;
+		lots[entry.side()] -= entry.qty;
+		companyTotals.set(entry.company(), owner.lots[BUY] + owner.lots[SELL]);
+		fillsAreValid = false;
+	}
+
+	/// <summary>Makes the current matched size visible to getMatchingSizeForSecurity().</summary>
+	void publish() noexcept {
+		const uint64_t acrossCompanies = lots[BUY] + lots[SELL] - companyTotals.max();
+		matched.store(std::min({ lots[BUY], lots[SELL], acrossCompanies }), std::memory_order_release);
+	}
+
+	// read without locks
+	const std::string name;
+	const uint64_t hash;
+	std::atomic<uint64_t> matched{ 0 };
+
+	// protected by the mutex (or by holding every stripe)
+	alignas(CACHE_LINE) SpinMutex mutex;
+	uint64_t lots[2] = { 0, 0 };
+	std::vector<Entry> entries;
+	MaxTree companyTotals;
+	std::vector<Company> companies;
+	std::vector<uint32_t> companyIndex;   // open addressing: company number + 1, 0 is free
+	std::vector<uint32_t> fills;          // filled lots of each entry, if fillsAreValid
+	bool fillsAreValid = false;
+	bool touched = false;                 // batch cancels: waiting for publish()
+	Book* nextTouched = nullptr;
+};
+
+} // namespace
 
 
 /// <summary>
-/// Adds the order into current order cache.
-/// Remark: O(1)
+/// Order cache state.
+///
+/// Locking: every change holds the stripe of the order's identifier from start to end and, inside
+/// it, the mutex of the user or of the book (one at a time). Whoever holds all stripes is alone,
+/// which makes batch cancels and listings atomic. The matched size is read without locks.
 /// </summary>
-/// <param name="order">The order.</param>
+struct OrderCache::Impl {
+
+	struct alignas(CACHE_LINE) Stripe {
+		SpinMutex mutex;
+		IdTable ids;
+		RecordPool pool;
+		std::atomic<size_t> count{ 0 };
+	};
+
+	/// <summary>Holds every stripe (always taken in the same order: no deadlocks).</summary>
+	class AllStripesLock {
+	 public:
+		explicit AllStripesLock(Impl& impl) : m_impl(impl) {
+			for (Stripe& stripe : m_impl.stripes)
+				stripe.mutex.lock();
+		}
+		~AllStripesLock() {
+			for (Stripe& stripe : m_impl.stripes)
+				stripe.mutex.unlock();
+		}
+		AllStripesLock(const AllStripesLock&) = delete;
+		AllStripesLock& operator=(const AllStripesLock&) = delete;
+	 private:
+		Impl& m_impl;
+	};
+
+	Impl() {
+		std::random_device random;
+		seed = (static_cast<uint64_t>(random()) << 32) ^ random();
+	}
+
+	uint64_t hashOf(const std::string& text) const noexcept { return hashText(text, seed); }
+
+	// high bits: the low ones choose the position on the stripe's table
+	Stripe& stripeOf(uint64_t hash) noexcept { return stripes[(hash >> 48) & (STRIPES - 1)]; }
+
+	/// <returns>false if the order identifier is already in use</returns>
+	bool add(Order&& order) {
+		const uint32_t side = order.side() == "Sell" ? SELL : BUY;
+		const uint32_t qty = order.qty();
+		std::string id = std::move(order).orderId();
+		std::string companyName = std::move(order).company();
+		const uint64_t hash = hashOf(id);
+		const uint64_t bookHash = hashOf(order.securityId());
+		const uint64_t userHash = hashOf(order.user());
+		const uint64_t companyHash = hashOf(companyName);
+
+		Stripe& stripe = stripeOf(hash);
+		scoped_lock lock(stripe.mutex);
+		if (stripe.ids.find(id, hash))
+			return false;
+
+		// everything that may run out of memory comes before (or is undone by) the last step that can fail
+		stripe.ids.reserveOne();
+		Book& book = books.findOrCreate(order.securityId(), bookHash);
+		User& user = users.findOrCreate(order.user(), userHash);
+		Record* record = stripe.pool.take();
+		record->id = std::move(id);
+		record->hash = hash;
+		record->book = &book;
+		record->user = &user;
+		try {
+			user.add(record);
+		}
+		catch (...) {
+			stripe.pool.give(record);
+			throw;
+		}
+		try {
+			scoped_lock bookLock(book.mutex);
+			const uint32_t company = book.findOrCreateCompany(companyName, companyHash);
+			book.add(record, company, side, qty, sequence.fetch_add(1, std::memory_order_relaxed));
+			book.publish();
+		}
+		catch (...) {
+			user.remove(record);
+			stripe.pool.give(record);
+			throw;
+		}
+		stripe.ids.insert(record);
+		stripe.count.store(stripe.ids.size(), std::memory_order_relaxed);
+		return true;
+	}
+
+	/// <returns>false if there is no such order</returns>
+	bool cancel(const std::string& id) {
+		const uint64_t hash = hashOf(id);
+		Stripe& stripe = stripeOf(hash);
+		scoped_lock lock(stripe.mutex);
+		Record* record = stripe.ids.find(id, hash);
+		if (!record)
+			return false;
+		record->user->remove(record);
+		{
+			scoped_lock bookLock(record->book->mutex);
+			record->book->remove(record);
+			record->book->publish();
+		}
+		forget(record);
+		return true;
+	}
+
+	/// <returns>false if the user never had orders</returns>
+	bool cancelUser(const std::string& name) {
+		User* user = users.find(name, hashOf(name));
+		if (!user)
+			return false;
+		AllStripesLock lock(*this);
+		Book* touched = nullptr;
+		for (Record* record : user->orders) {
+			Book* book = record->book;
+			book->remove(record);
+			if (!book->touched) {
+				book->touched = true;
+				book->nextTouched = touched;
+				touched = book;
+			}
+			forget(record);
+		}
+		user->orders.clear();
+		// one publication per security: queries see all of the cancels or none
+		for (; touched; touched = touched->nextTouched) {
+			touched->touched = false;
+			touched->publish();
+		}
+		return true;
+	}
+
+	/// <returns>false if the security never had orders</returns>
+	bool cancelSecurity(const std::string& name, uint32_t minQty) {
+		Book* book = books.find(name, hashOf(name));
+		if (!book)
+			return false;
+		AllStripesLock lock(*this);
+		for (size_t i = 0; i < book->entries.size(); ) {
+			if (book->entries[i].qty < minQty) {
+				i++;
+				continue;
+			}
+			Record* record = book->entries[i].record;
+			record->user->remove(record);
+			book->remove(record);   // brings another entry to this position
+			forget(record);
+		}
+		book->publish();
+		return true;
+	}
+
+	/// <summary>Releases a record that was already removed from its user and book. Requires its stripe.</summary>
+	void forget(Record* record) noexcept {
+		Stripe& stripe = stripeOf(record->hash);
+		stripe.ids.erase(record);
+		stripe.pool.give(record);
+		stripe.count.store(stripe.ids.size(), std::memory_order_relaxed);
+	}
+
+	static Order makeOrder(const Book& book, size_t position) {
+		const Book::Entry& entry = book.entries[position];
+		return Order(entry.record->id, book.name, entry.side() == SELL ? "Sell" : "Buy", entry.qty,
+			entry.record->user->name, book.companies[entry.company()].name);
+	}
+
+	uint64_t seed;
+	NameTable<Book> books;
+	NameTable<User> users;
+	Stripe stripes[STRIPES];
+	alignas(CACHE_LINE) std::atomic<uint64_t> sequence{ 0 };
+};
+
+
+/********************************************************************************************************************************
+
+															PUBLIC MEMBERS
+
+********************************************************************************************************************************/
+
+OrderCache::OrderCache() : _impl(new Impl()) { }
+
+OrderCache::~OrderCache() = default;
+
+
 void OrderCache::addOrder(Order order) {
 
-	// thread-safe lock (writting data)
-	write_lock lock = lockForUpdateOrders();
+	SHOW_EXECUTION_TIME("adding order execution time: ");
+	DEBUG_MESSAGE("adding " << order.str());
 
-	#ifdef SHOW_EXECUTION_TIMES
-	auto start = TestUtils::tic();
-	#endif
-
-	#ifdef _DEBUG
-	utils::osyncstream out;
-	if (_verbose)
-		out << "adding new order [OrderCache::addOrder()]\n";
-	#endif // _DEBUG
-		
-	// parameters validation: checks for duplicated orders 
-	if (exists(order.orderId())) {
+	if (!_impl->add(std::move(order))) {
+		DEBUG_MESSAGE("WARNING: duplicated order id, order ignored");
 		#ifdef THROW_EXCEPTIONS
 		throw std::invalid_argument("error adding order: duplicated order id");
-		#else
-		return;
-		#endif // THROW_EXCEPTIONS
-	}
-	
-	// stores the order (remark: uses 'std::move' for not coping the Order instance)
-	_orders.push_front(std::move(order));
-
-	// gets the order interator/pointer
-	order_ptr ptr = _orders.begin();
-	
-	// stores the indexes for fast access - O(1)
-	_orderIndex.insert({ ptr->orderId(), ptr}); // index by order ID  (orderId => order ptr [1:1])		
-	_userOrdersIndex[ptr->user()].insert(ptr->orderId()); // index by user (user => orderId [1:n])
-	_securityOrdersIndex[ptr->securityId()].insert(ptr->orderId()); // index by security (securityId => orderId [1:n])
-
-	// stores indexes specialized for matching algorithim (critical path - O(1))	
-	order_list& matchIndex = isBuySide(ptr) ? 
-		_securityLongOrdersIndex[ptr->securityId()] : 
-		_securityShortOrdersIndex[ptr->securityId()];
-	
-	matchIndex.push_back(ptr);
-		
-	#ifdef _DEBUG
-	if (_verbose) {
-		out << "OrderCache{size: " << size() << "} - order added: " << ptr->str() << '\n';
-		out.flush();
-	}
-	#endif // _DEBUG
-
-	#ifdef USE_CACHED_MATCHING_AT_ADD_ORDER		
-	//
-	// does order matching (order filling) 
-	// as the orders are inserted (and cache matched values)
-	//	
-	matchOrderInCache(ptr, false);	
-	#endif
-
-	#ifdef SHOW_EXECUTION_TIMES
-	TestUtils::toc(start, "adding order execution time: ");
-	#endif
-}
-
-
-/// <summary>
-/// Cancels the order by specified Id (thread-safe).
-/// Remark: O(1)
-/// </summary>
-/// <param name="orderId">The order identifier.</param>
-void OrderCache::cancelOrder(const std::string& orderId) {
-	
-	#ifdef SHOW_EXECUTION_TIMES
-	auto start = TestUtils::tic();
-	#endif
-
-	// thread-safe lock (writting data)
-	write_lock lock = lockForUpdateOrders();
-
-	cancelSingleOrder(orderId, false);	
-
-	#ifdef SHOW_EXECUTION_TIMES
-	TestUtils::toc(start, "cancel order execution time: ");
-	#endif
-
-}
-
-
-/// <summary>
-/// Cancels the orders for the specified user  (thread-safe).
-/// </summary>
-/// <param name="user">The user.</param>
-void OrderCache::cancelOrdersForUser(const std::string& user) {
-	
-	// thread-safe lock (writting data)
-	write_lock lock = lockForUpdateOrders();
-
-	#ifdef SHOW_EXECUTION_TIMES
-	auto start = TestUtils::tic();
-	#endif
-
-	#ifdef _DEBUG
-	utils::osyncstream out;
-	if (_verbose)
-		out << "\nCanceling all orders by user: '" << user << "' [OrderCache::cancelOrdersForUser()]\n";
-	#endif // _DEBUG
-	
-	// parameters validation: checks for nonexistent user
-	if (!_userOrdersIndex.count(user)) {
-		#ifdef _DEBUG
-		if (_verbose)
-			out << "\nNo orders for user: '" << user << "'\n";
-		#endif // _DEBUG
-
-		#ifdef THROW_EXCEPTIONS
-		throw std::range_error("error cancelling order for user: user not found!");
-		#else		
-		return;
-		#endif 
-	}
-
-	// gets all orders from user with O(1)
-	orders_keys ordersKeys = _userOrdersIndex[user];
-
-	#ifdef _DEBUG
-	if (_verbose) {
-		out << " - Users orders:\n";
-		for (auto& orderId : ordersKeys)
-			out << "   " << orderId << '\n';
-		out.flush();
-	}
-	#endif // _DEBUG
-
-	cancelOrders(ordersKeys, 0);
-
-	#ifdef SHOW_EXECUTION_TIMES
-	TestUtils::toc(start, "cancel all orders from user execution time: ");
-	#endif
-}
-
-
-/// <summary>
-/// Cancels the orders for sec identifier with minimum quantity of lots (thread-safe).
-/// </summary>
-/// <param name="securityId">The security identifier.</param>
-/// <param name="minQty">The minimum size to cancel the order.</param>
-void OrderCache::cancelOrdersForSecIdWithMinimumQty(const std::string& securityId, unsigned int minQty) {
-	
-	// thread-safe lock (writting data)
-	write_lock lock = lockForUpdateOrders();
-
-	#if defined(SHOW_EXECUTION_TIMES)	
-	auto start = TestUtils::tic();	
-	#endif
-
-	#ifdef _DEBUG
-	utils::osyncstream out;
-
-	if (_verbose) {
-		out << "\nCanceling all orders by security: '" << securityId << "' ";
-		if (minQty > 0)
-			out << "[min: " << minQty << "] ";
-		out << "[OrderCache::cancelOrdersForSecIdWithMinimumQty()]\n";
-	}
-	#endif // _DEBUG
-
-	// parameters validation: checks for nonexistent security
-	if (!_securityOrdersIndex.count(securityId)) {
-		#ifdef _DEBUG
-		if (_verbose)
-			out << "\nNo orders for security: '" << securityId << "'\n";
-		#endif // _DEBUG
-
-		#ifdef THROW_EXCEPTIONS
-		throw std::range_error("error cancelling order for security: security id not found");
-		#else
-		return;
 		#endif
 	}
-	
-	// gets all orders from security with O(1)
-	orders_keys ordersKeys = _securityOrdersIndex[securityId];
-	
-	#ifdef _DEBUG
-	if (_verbose) {
-		out << " - Security orders:\n";
-		for (auto& orderId : ordersKeys)
-			out << "   " << orderId << '\n';
-		out.flush();
-	}
-	#endif // _DEBUG
-
-	cancelOrders(ordersKeys, minQty);
-	
-	#ifdef SHOW_EXECUTION_TIMES
-	TestUtils::toc(start, "cancel all orders from security execution time: ");
-	#endif
 }
 
 
-/// <summary>
-/// Gets the matching size for security.
-/// Remark: O(1)
-/// </summary>
-/// <param name="securityId">The security identifier.</param>
-/// <returns></returns>
+void OrderCache::cancelOrder(const std::string& orderId) {
+
+	SHOW_EXECUTION_TIME("cancel order execution time: ");
+	DEBUG_MESSAGE("cancelling order '" << orderId << "'");
+
+	if (!_impl->cancel(orderId)) {
+		DEBUG_MESSAGE("WARNING: order id not found: '" << orderId << "'");
+		#ifdef THROW_EXCEPTIONS
+		throw std::invalid_argument("error cancelling order: order id not found");
+		#endif
+	}
+}
+
+
+void OrderCache::cancelOrdersForUser(const std::string& user) {
+
+	SHOW_EXECUTION_TIME("cancel all orders from user execution time: ");
+	DEBUG_MESSAGE("cancelling all orders by user '" << user << "'");
+
+	if (!_impl->cancelUser(user)) {
+		DEBUG_MESSAGE("no orders for user '" << user << "'");
+		#ifdef THROW_EXCEPTIONS
+		throw std::range_error("error cancelling order for user: user not found!");
+		#endif
+	}
+}
+
+
+void OrderCache::cancelOrdersForSecIdWithMinimumQty(const std::string& securityId, unsigned int minQty) {
+
+	SHOW_EXECUTION_TIME("cancel all orders from security execution time: ");
+	DEBUG_MESSAGE("cancelling all orders by security '" << securityId << "' [min: " << minQty << "]");
+
+	if (!_impl->cancelSecurity(securityId, minQty)) {
+		DEBUG_MESSAGE("no orders for security '" << securityId << "'");
+		#ifdef THROW_EXCEPTIONS
+		throw std::range_error("error cancelling order for security: security id not found");
+		#endif
+	}
+}
+
+
 unsigned int OrderCache::getMatchingSizeForSecurity(const std::string& securityId) {
 
-	// thread-safe lock (reading data)
-	read_lock lock = lockForReadOrders();
+	SHOW_EXECUTION_TIME("finding order matches security execution time: ");
 
-	#if defined(_DEBUG) || defined(SHOW_EXECUTION_TIMES)
-	auto start = debug::TestUtils::tic();
-	utils::osyncstream out;
-	#endif
-
-	// parameters validation: checks for nonexistent security
-	if (!_securityOrdersIndex.count(securityId)) {
-		#ifdef _DEBUG
-		if (_verbose)
-			out << "\nNo orders for securitu '" << securityId << "'\n";
-		#endif // _DEBUG
-
+	const Book* book = _impl->books.find(securityId, _impl->hashOf(securityId));
+	if (!book) {
+		DEBUG_MESSAGE("no orders for security '" << securityId << "'");
 		#ifdef THROW_EXCEPTIONS
 		throw std::range_error("error matching orders for security: security id not found");
 		#else
 		return 0;
 		#endif
 	}
-	
-	int qty = 0;
 
-#ifndef USE_CACHED_MATCHING_AT_ADD_ORDER
-	//
-	// single thread appproach - O(n)
-	//
-
-	#ifdef _DEBUG
-	if (_verbose)
-		out << "evaluating all matches at 'getMatchingSizeForSecurity()' call.\n";
-	#endif // _DEBUG
-
-	//
-	// The order matching precedure should only be called if
-	// the matching at insertion mode is not enabled
-	// i.e., USE_CACHED_MATCHING_AT_ADD_ORDER is not defined
-	//	
-	if (!_multiThread || size() < 2) {
-		//
-		// single thread / iteractive approach - O(n) (one loop per buy order)
-		// (performance comparison purposes only)
-		//
-		for (order_ptr& order : _securityLongOrdersIndex[securityId])
-			qty += matchOrderInCache(order, false);
-	}
-	else {
-		//
-		// multithread approach - O(n) (i.e., one thread per buy order)
-		//		
-		_ThreadPool.clear();
-		unsigned int nthreads = std::thread::hardware_concurrency();		
-
-		for (order_ptr& order : _securityLongOrdersIndex[securityId]) {
-			{
-				// adds new thread to the pool
-				std::lock_guard<std::mutex> lock(_ThreadPoolMutex);
-				_ThreadPool.emplace_back(
-					std::thread(&OrderCache::matchOrderInPool, this, order));
-			}
-			while (true) {
-				// wait for a slot to be freed.
-				std::this_thread::yield();
-				std::lock_guard<std::mutex> lock(_ThreadPoolMutex);
-				if (_ThreadPool.size() < nthreads)
-					break;
-			}
-		}
-
-		// wait for the last tasks to be done
-		while (true) {
-			std::this_thread::yield();
-			std::lock_guard<std::mutex> lock(_ThreadPoolMutex);
-			if (_ThreadPool.empty())
-				break;			
-		}
-
-		//
-		//// Simplistic approach (no thread pool)		
-		// 
-		//std::vector<std::thread> threads;
-		//for (order_ptr& order : _securityLongOrdersIndex[securityId]) {
-		//	threads.push_back(std::thread(&OrderCache::matchOrderInCache, this, order, true));
-		//}
-		//// waits for all threads to finish
-		//for (auto& thread : threads) 
-		//	thread.join();
-		
-		// returns the values (in cache after the matches)
-		qty = getMatchedQuantityInCache(securityId);
-	}
-		
-#else // USE_CACHED_MATCHING_AT_ADD_ORDER
-
-	#ifdef _DEBUG
-	if (_verbose) {
-		out << "gets matched order value from cached - O(1)\n";
-		out.flush();
-	}
-	#endif // _DEBUG
-
-	// values are already stored in cache (no need to do anything)
-	qty = getMatchedQuantityInCache(securityId);
-
-#endif // USE_CACHED_MATCHING_AT_ADD_ORDER
-		
-	#ifdef SHOW_EXECUTION_TIMES
-	TestUtils::toc(start, "finding order matches security execution time: ");
-	#endif
-
-	return qty;
+	const uint64_t matched = book->matched.load(std::memory_order_acquire);
+	DEBUG_MESSAGE("matched quantity for security '" << securityId << "': " << matched << " lots");
+	return static_cast<unsigned int>(std::min<uint64_t>(matched, UINT_MAX));
 }
 
 
-/// <summary>
-/// Gets all orders in current cache instance as a vector
-/// </summary>
-/// <returns>
-/// vector of orders
-/// </returns>
 std::vector<Order> OrderCache::getAllOrders() const {
-	
-	#ifdef SHOW_EXECUTION_TIMES
-	auto start = TestUtils::tic();
-	#endif
 
-	// thread-safe lock (reading data)
-	read_lock lock = lockForReadOrders();
-	
-	//
-	// retruns cached list to vector	
-	// 
-	// This is a design trade-off between:
-	//   - vector access interface on "getAllOrders()" (current method)
-	//   - batch removal of orders on "cancelOrdersForUser()" and "cancelOrdersForSecIdWithMinimumQty()"
-	//
-	// The list data structure enabled to remove items with O(1), and therefore the 
-	// orders batch removal methods can be O(n), otherwise they will be O(n.m).
-	// The trade-off is that the current method is O(n) instead of O(1) if orther were at a "std::vector"
-	//
-	return std::vector<Order>(_orders.cbegin(), _orders.cend());
+	SHOW_EXECUTION_TIME("get all orders execution time: ");
 
-	#ifdef SHOW_EXECUTION_TIMES
-	TestUtils::toc(start, "get all orders execution time: ");
-	#endif
+	struct Position {
+		uint64_t sequence;
+		const Book* book;
+		size_t index;
+	};
+
+	std::vector<Position> positions;
+	std::vector<Order> orders;
+	Impl::AllStripesLock lock(*_impl);
+
+	size_t count = 0;
+	for (const auto& book : _impl->books.items())
+		count += book->entries.size();
+	positions.reserve(count);
+	orders.reserve(count);
+
+	for (const auto& book : _impl->books.items())
+		for (size_t i = 0; i < book->entries.size(); i++)
+			positions.push_back(Position{ book->entries[i].sequence, book.get(), i });
+	std::sort(positions.begin(), positions.end(),
+		[](const Position& left, const Position& right) { return left.sequence > right.sequence; });
+	for (const Position& position : positions)
+		orders.push_back(Impl::makeOrder(*position.book, position.index));
+	return orders;
 }
 
 
-/// <summary>
-/// Gets the order by the specified order identifier.
-/// ** Convenience accessor **
-/// remark: ** this is NOT required for the proposed problem itself, just a "aditional feature"... **
-/// </summary>
-/// <param name="orderId">The order identifier.</param>
-/// <returns></returns>
-const Order& OrderCache::operator[] (const std::string& orderId) {
-	
+Order OrderCache::operator[] (const std::string& orderId) const {
+
 	return getOrder(orderId);
 }
 
 
-/// <summary>
-/// Gets order by specified order id.
-/// remark: O(1)
-/// remark: ** this is NOT required for the proposed problem itself, just a "aditional feature"... **
-/// </summary>
-/// <param name="user">The order id.</param>
-/// <returns>the order</returns>
-Order& OrderCache::getOrder(const std::string& orderId) const {	
-	
-	#ifdef SHOW_EXECUTION_TIMES
-	auto start = TestUtils::tic();
-	#endif
+Order OrderCache::getOrder(const std::string& orderId) const {
 
-	read_lock lock = lockForReadOrders();
+	SHOW_EXECUTION_TIME("get order by id execution time: ");
 
-	// parameters validation: checks for nonexistent orders
-	#ifdef THROW_EXCEPTIONS		
-	if (!exists(orderId))
-		throw std::range_error("order not found");	
-	#endif
+	const uint64_t hash = _impl->hashOf(orderId);
+	Impl::Stripe& stripe = _impl->stripeOf(hash);
+	scoped_lock lock(stripe.mutex);
+	const Record* record = stripe.ids.find(orderId, hash);
+	if (!record)
+		throw std::out_of_range("order not found");
 
-	// gets order by index - O(1)
-	return *_orderIndex.at(orderId);
-
-	#ifdef SHOW_EXECUTION_TIMES
-	TestUtils::toc(start, "get order by id execution time: ");
-	#endif
+	Book& book = *record->book;
+	scoped_lock bookLock(book.mutex);
+	return Impl::makeOrder(book, record->bookPosition);
 }
 
 
-/// <summary>
-/// Gets all orders matches by specified security identifier
-/// </summary>
-/// <param name="securityId">The security identifier.</param>
-/// <returns></returns>
 std::vector<OrderFill> OrderCache::getAllOrderMatches() const {
 
-	read_lock lock = lockForReadOrders();
-
-	// moves cached internal list to vector - O(n), see comments on
-	// code of OrderCache::getAllOrders()
-	return std::vector<OrderFill>(_orderMatches.cbegin(), _orderMatches.cend());
-}
-
-
-/// <summary>
-/// Gets all orders matches by specified security identifier
-/// </summary>
-/// <param name="securityId">The security identifier.</param>
-/// <returns></returns>
-std::vector<OrderFill> OrderCache::getOrderMatchesBySecurity(const std::string& securityId) const {
-
-	read_lock lock = lockForReadOrders();
-
-	// parameters validation: checks for nonexistent security
-	if (!_securityOrdersIndex.count(securityId))
-		return std::vector<OrderFill>();
-
-#ifndef USE_CACHED_MATCHING_AT_ADD_ORDER	
-	//
-	// not implemented for this case (lack of time... kkkk) 
-	//
 	return std::vector<OrderFill>();
-#else
-
-	// returns cached values
-	auto& orders = _orderMatches;
-
-	// moves cached internal list to vector - O(n), see comments on
-	// code of OrderCache::getAllOrders()
-	return std::vector<OrderFill>(orders.cbegin(), orders.cend());
-
-#endif	
-
-};
-
-
-/// <summary>
-/// Checks the order existence by the specified order identifier (Id).
-/// remark: O(1)
-/// remark: ** this is NOT required for the proposed problem itself, just a "aditional feature"... **
-/// </summary>
-/// <param name="orderId">The order identifier.</param>
-/// <returns>
-/// True case order is found, False otherwise
-/// </returns>
-const bool OrderCache::exists(const std::string& orderId) const {
-
-	// checks index map hash with O(1) - using "map.contains_key()"
-	return _orderIndex.count(orderId) > 0;
 }
 
 
-/// <summary>
-/// Gets the number of orders in current cache instance.
-/// remark: O(1)
-/// remark: ** this is NOT required for the proposed problem itself, just a "aditional feature"... **
-/// </summary>
-/// <returns></returns>
-const size_t OrderCache::size() const {
+std::vector<OrderFill> OrderCache::getOrderMatchesBySecurity(const std::string&) const {
 
-	// gets cache size with O(1) - using "map.size()"
-	return _orderIndex.size();
+	return std::vector<OrderFill>();
 }
 
 
+bool OrderCache::exists(const std::string& orderId) const {
 
-/********************************************************************************************************************************
-
-															PRIVATE MEMBERS
-
-********************************************************************************************************************************/
-
-
-
-/// <summary>
-/// Cancels the order [PRIVATE]
-/// remark: O(1)
-/// </summary>
-/// <param name="orderId">The order identifier.</param>
-/// <param name="minQty">Only cancel the specified order if the order quantity if greather than minQty value.</param>
-void OrderCache::cancelSingleOrder(const std::string& orderId, unsigned int minQty, bool lockOrder) {
-	
-	#if defined(_DEBUG) || defined(SHOW_EXECUTION_TIMES)
-	utils::osyncstream out;
-	#endif // _DEBUG
-
-	// parameters validation: checks for nonexistent orders
-	if (!_orderIndex.count(orderId)) {
-		#ifdef _DEBUG
-		if (!exists(orderId) && !lockOrder)
-			out << "WARNING: order id not found: '" << orderId << "'\n";
-		#endif // _DEBUG
-		#ifdef THROW_EXCEPTIONS	
-		throw std::invalid_argument("error cancelling order: order id not found");
-		#else
-		return;
-		#endif // THROW_EXCEPTIONS	
-	}
-
-	// only locks on multi-thread 
-	//lockOrder = lockOrder && _multiThread;
-
-	#ifdef _DEBUG
-	if (_verbose) {
-		out << " - cancelling order id: '" << orderId << "'";
-		if (minQty > 0)
-			out << "[min:" << minQty << "]";
-		out << " [cancelSingleOrder()] " << (lockOrder ? "[lock]\n" : "[no lock]\n");
-	}
-	#endif // _DEBUG
-
-	// retrives order pointer (as iterator) by "orderId" with O(1)  
-	// (fast order access)
-	order_ptr ptr = _orderIndex[orderId];
-		
-	if (minQty > 0 && ptr->qty() < minQty)
-		// checkes for mininum quantity of lots criteria for cancelation, if applicable.
-		return;
-
-	if (lockOrder) 
-		ptr->lock();
-
-	//std::mutex _lockTest;
-	//std::lock_guard<std::mutex> guard(_lockTest);
-	
-	// removes order cached indexes	with O(1)
-	_userOrdersIndex[ptr->user()].erase(orderId);
-	_securityOrdersIndex[ptr->securityId()].erase(orderId);
-	
-	// removes order indexes (optimized for the order matching procedure)
-	std::shared_mutex& mtx = isBuySide(ptr) ?
-		_longOrdersMutex : _shortOrdersMutex;
-
-	order_list& index = isBuySide(ptr) ?
-		_securityLongOrdersIndex[ptr->securityId()] :
-		_securityShortOrdersIndex[ptr->securityId()];
-		
-	index.erase(std::remove_if(index.begin(), index.end(),
-		[&orderId](auto& o) { return o->orderId() == orderId; }));
-		
-	// removes the main order index with O(1) 
-	_orderIndex.erase(orderId);
-
-	if (lockOrder) 
-		ptr->unlock();
-	
-	// removes the order instance itself with O(1)	
-	_orders.erase(ptr);
-	
-	#ifdef _DEBUG
-	if (exists(orderId)) 
-		out << "WARN: order not deleted: " << orderId << "\n";			
-	else if (_verbose)
-		out << "cache{size: " << size() << "} - order deleted: " << orderId << "\n";
-	
-	out.flush();
-	#endif // _DEBUG
+	const uint64_t hash = _impl->hashOf(orderId);
+	Impl::Stripe& stripe = _impl->stripeOf(hash);
+	scoped_lock lock(stripe.mutex);
+	return stripe.ids.find(orderId, hash) != nullptr;
 }
 
 
+size_t OrderCache::size() const {
 
-/// <summary>
-/// Cancels the orders (uses multithreading if required) [PRIVATE - auxiliar function]
-/// </summary>
-/// <param name="orders">The order identifiers.</param>
-/// <param name="minQty">Only cancel the specified order if the order quantity if greather than minQty value.</param>
-void OrderCache::cancelOrders(orders_keys& orders, unsigned int minQty) {
-
-	// number of elements in the set of orders identifiers to remove
-	const unsigned int size = (unsigned int)orders.size();
-	// number of threads
-	const unsigned int nthreads = _multiThread ? std::thread::hardware_concurrency() : 1;
-	// the set will be processed in chunks os size:
-	const unsigned int chunkSize = (nthreads == 1 || size <= nthreads) ? size : 1 + ((size - 1) / nthreads);
-	// single thread approach: if required OR the chunk size 
-	// of the vector does not compensate for the thread overhead!		
-	bool singleThreadDelete = !_multiThread || chunkSize < DELETE_CHUNK_SIZE;
-
-	#ifdef _DEBUG
-	utils::osyncstream out;
-	out << "Cancel orders [OrderCache::cancelOrders() - private]: \n";
-	out << " - nthreads: " << nthreads << "\n";
-	out << " - chunk size: " << chunkSize << "\n";
-	out << " - multithread: " << (singleThreadDelete ? "no\n" : "yes\n");
-	out.flush();
-	#endif // _DEBUG
-	
-	singleThreadDelete = true;
-
-	if (singleThreadDelete) {
-		// single thread approach: if required OR the chunk size 
-		// of the vector does not compensate for the thread overhead!		
-		for (auto& orderId : orders) 			
-			cancelSingleOrder(std::ref(orderId), minQty, false);				
-	}
-	else
-	{
-		//
-		// multithread approach
-		//		
-		std::vector<std::thread> threads;
-
-		// creates a "removal" thread for each order chunk set (of size "chunkSize")
-
-				
-		// waits for all threads to finish
-		for (auto& thread : threads)
-			thread.join();
-	}	
-}
-
-
-/// <summary>
-/// Cancels the orders on the specified range
-/// [PRIVATE - auxiliar function: used only at OrderCache::cancelOrders()]
-/// 
-/// Remark: defined for order removal multi-threading approach (maintability and readability)
-/// </summary>
-/// <param name="orders">The order identifiers.</param>
-/// <param name="start">start iterator.</param>
-/// <param name="start">end iterator.</param>
-/// <param name="minQty">Only cancel the specified order if the order quantity if greather than minQty value.</param>
-void OrderCache::cancelOrdersRange(orders_keys& orders, orders_keys::iterator& start, orders_keys::iterator& end, unsigned int minQty) {
-
-	#ifdef _DEBUG
-	utils::osyncstream out;
-	out << " - starting thread for deleting orders - start id: '" << *start << "' \n";
-	out.flush();
-	#endif // _DEBUG
-
-	// for each order between the iterators (removes sequentially the chunk)
-	for (orders_keys::iterator it = start; it != end; it++) {		
-		cancelSingleOrder(*it, minQty, true);
-	}	
-}
-
-
-
-/// <summary>
-/// 
-/// Finds matches for the specified order and store it in cache [PRIVATE]
-/// 
-/// This is the O(n) implementation of "Unsorted Greedy" order pair matching (Algorithm 1, page 31)
-/// as described in Jonsou, V. and Steen, A. (2023), 
-/// available at <https://www.diva-portal.org/smash/get/diva2:1765801/FULLTEXT01.pdf> 
-/// 
-/// This function can used to:
-///    - searches for matches at "getMatchingSizeForSecurity()" (multithread), case USE_CACHED_MATCHING_AT_ADD_ORDER is NOT defined
-///    - searches for matches at "addOrder()", case macro USE_CACHED_MATCHING_AT_ADD_ORDER is defined
-///      
-/// On second approach, the matches values are stored in cached, and the method "getMatchingSizeForSecurity()"
-/// itself workes with O(1)
-/// 
-/// see file at "./docs/paper.pdf"
-/// </summary>
-/// <param name="orderId">The order identifier.</param>
-unsigned int OrderCache::matchOrderInCache(order_ptr& order, bool lockOrder) {
-
-	#ifdef _DEBUG 
-	auto start = debug::TestUtils::tic();
-	utils::osyncstream out;
-	if (_verbose)
-		out << " - OrderCache::matchOrderInCache()\n";
-	#endif // _DEBUG
-
-	// locks the current order only!! 
-	// Others order can be written by other threads!
-	if (lockOrder)
-		order->lock();
-
-	if (order->isFilled()) {
-		// already filled: nothing to do!
-		// release order and return immediately (0 matched lots)
-		#ifdef _DEBUG 
-		if (_verbose)
-			out << "  order already filled! [working lots: " << order->workingQty() << "\n";
-		#endif // _DEBUG
-
-		if (lockOrder)
-			order->unlock();
-		
-		return 0;
-	}
-
-	#ifdef _DEBUG	
-	if (_verbose) {
-		debug::TestUtils::print(out, "*");
-		out << " - searching for matches (i.e. after add) and storing it in cache: \n   " << order->str() << '\n';
-	}
-	#endif // _DEBUG
-
-	// gets possible counterparties for the specified order 
-	// (defined by order security and "buy/sell" side)
-	const bool isBuy = isBuySide(order);	
-
-	// - uses sell counterparties to matches buy orders
-	// - uses buy counterparties to matches sell orders
-	order_list counterParties = isBuy ?
-		_securityShortOrdersIndex[order->securityId()] :
-		_securityLongOrdersIndex[order->securityId()];
-
-
-	if (!counterParties.size()) {
-		// no counterparties to match!		
-		#ifdef _DEBUG
-		if (_verbose) {
-			out << "   No " << (isBuy ? "Sell" : "Buy") << " counterparties for match on security: " << order->securityId() << '\n';
-			debug::TestUtils::print(out, "*");
-		}
-		#endif // _DEBUG
-		// release order and return immediately (0 matched lots)
-		if (lockOrder)
-			order->unlock();
-		return 0;
-	}
-
-	#ifdef _DEBUG
-	// list all counterparties for specified order
-	if (_verbose) {
-		out << "   avaliable (possible) counterparties:\n";
-		debug::TestUtils::print(out, counterParties, 6);
-	} 
-	#endif // _DEBUG
-
-
-	unsigned int matchedQuantity = 0;
-	int counter = 0;
-
-	// for each possible counterparty order
-	for (order_ptr& counterPartyOrder : counterParties) {
-		
-		// locks the counterparty order candidate
-		if (lockOrder)
-			counterPartyOrder->lock();
-		
-		#ifdef _DEBUG
-		if (_verbose)
-			out << "  checking counterparty: " << counterPartyOrder->str() << '\n';
-		#endif // _DEBUG	 
-
-		// company cannot trade with itself (no internal trades): skip orders from same company!
-		if (counterPartyOrder->isFilled() 
-			|| order->company() == counterPartyOrder->company()) {
-
-			#ifdef _DEBUG
-			if (_verbose) {
-				out << "   skipping conterparty: ";
-				if (order->company() == counterPartyOrder->company())
-					out << "same company [" << order->company() << "]\n";
-				else
-					out << "no remaining position [" << counterPartyOrder->workingQty() << "]\n";
-			}
-			#endif
-
-			// unlock and skip counterparty
-			if (lockOrder)
-				counterPartyOrder->unlock();
-			continue;
-		}
-		// gets the tradable quantity of lots between current buy and sell order
-		// i.e., the counterparties should have at LEAST the same working quantity in order to trade!
-		unsigned int qty = std::min(order->workingQty(), counterPartyOrder->workingQty());
-		if (qty == 0) {
-
-			#ifdef _DEBUG
-			if (_verbose) {
-				out << " - no matches (0 lots) for:\n";
-				out << "       order:        " << order->str() << '\n';
-				out << "       counterparty: " << counterPartyOrder->str() << '\n';
-			}
-			#endif // _DEBUG
-			counterPartyOrder->unlock();
-			continue;
-		}
-
-		#ifdef _DEBUG
-		if (_verbose) {
-			out << " - Matched " << qty << " lots:\n";
-			out << "   order:        " << order->str() << '\n';
-			out << "   counterparty: " << counterPartyOrder->str() << '\n';
-		}
-		#endif // _DEBUG
-
-		// partially fill orders (i.e., on "qty" lots)
-		order->fillLots(qty);
-		counterPartyOrder->fillLots(qty);
-		counterPartyOrder->unlock();
-	
-		matchedQuantity += qty;
-
-#ifdef EXTENDED_INTERFACE
-		//
-		// stores deal information - Extended feature (not required for the proposed problem)
-		//
-		OrderFill& filledOrder = isBuy ?
-			OrderFill{ order->orderId(), counterPartyOrder->orderId(), qty } :
-			OrderFill{ counterPartyOrder->orderId(), order->orderId(), qty };
-		
-		// just stores deal information
-		_orderMatches.push_back(filledOrder);
-
-#endif //EXTENDED_INTERFACE
-		
-
-		#ifdef _DEBUG
-		if (_verbose) {
-			out << " - after match : \n";
-			out << "   order:        " << order->str() << '\n';
-			out << "   counterparty: " << counterPartyOrder->str() << '\n';
-			out << "   total matched quantity on order '" << order->orderId() << "': " << matchedQuantity << " lots\n";
-		}
-		#endif // _DEBUG
-
-		if (order->isFilled()) {
-			// the order is filled: all work is done!!!
-			break;
-		}
-	}
-		
-	if (lockOrder)
-		order->unlock();
-
-	// stores matched quantity of lots on cache (thread safe writing)
-	_matchedQuantityMutex.lock();
-	_matchedQuantity[order->securityId()] += matchedQuantity;
-	_matchedQuantityMutex.unlock();
-
-
-	#ifdef _DEBUG
-	if (_verbose) {
-		out << "   final matched quantity for order '" << order->orderId() << "': " << matchedQuantity << " lots.\n";
-		out << "   total matched quantity (cached) for security '" << order->securityId() << "': " << getMatchedQuantityInCache(order->securityId()) << " lots.\n";
-		debug::TestUtils::toc(out, start, "   elapsed time: ");
-		debug::TestUtils::print(out, "*");
-	}
-	#endif // _DEBUG
-
-	// ************* HERE *****************
-
-	return matchedQuantity;
-}
-
-
-void OrderCache::matchOrderInPool(order_ptr& ptr){
-
-	matchOrderInCache(std::ref(ptr), true);
-
-	// task is done, remove thread from pool
-	if (_ThreadPool.size() == 0)
-		return;
-
-	std::lock_guard<std::mutex> lock(_ThreadPoolMutex);
-	_ThreadPool.erase(
-		std::find_if(_ThreadPool.begin(), _ThreadPool.end(),
-			[](std::thread& x)
-			{
-				if (x.get_id() == std::this_thread::get_id())
-				{
-					// detach inside running thread
-					x.detach(); 
-					return true;
-				}
-				return false;
-			})
-	);
-}
-
-
-/// <summary>
-/// Gets the current cached matched quantity by security (thread-safe).
-/// </summary>
-/// <param name="securityId">The security identifier.</param>
-/// <returns></returns>
-unsigned int OrderCache::getMatchedQuantityInCache(const std::string& securityId) const {
-	
-	// locks for reading values
-	_matchedQuantityMutex.lock_shared();	
-
-	// remark: retunrs 0 in case of the security identifier was not found
-	unsigned int value = (_matchedQuantity.count(securityId) == 0) ? 0 :
-		_matchedQuantity.at(securityId);
-
-	_matchedQuantityMutex.unlock_shared();
-
-	return value;
+	size_t total = 0;
+	for (const Impl::Stripe& stripe : _impl->stripes)
+		total += stripe.count.load(std::memory_order_relaxed);
+	return total;
 }
