@@ -681,6 +681,139 @@ TEST_F(OrderCacheTest, T2_Threads_BatchCancelIsAtomic) {
 }
 
 
+// Test T3: The pairs of a security are consistent while batch cancels run
+TEST_F(OrderCacheTest, T3_Threads_PairsDuringBatchCancel) {
+    cache.setVerbose(false);
+    const unsigned int count = 2000;
+    cache.addOrder(Order{"sell", "SecId1", "Sell", 1000000, "User2", "CompanyB"});
+    std::atomic<int> partial{ 0 };
+    for (int round = 0; round < 100; round++) {
+        for (unsigned int i = 0; i < count; i++)
+            cache.addOrder(Order{std::to_string(i), "SecId1", "Buy", 10, "User1", "CompanyA"});
+        std::atomic<bool> stop{ false }, ready{ false };
+        std::thread reader([&] {
+            do {
+                const size_t pairs = cache.getOrderMatchesBySecurity("SecId1").size();
+                partial += pairs != 0 && pairs != count;
+                ready = true;
+            } while (!stop);
+        });
+        while (!ready)
+            std::this_thread::yield();
+        cache.cancelOrdersForUser("User1");
+        stop = true;
+        reader.join();
+    }
+    ASSERT_EQ(partial, 0);
+}
+
+
+// Test F1: Earlier orders are filled first, unless that reduces the matched size
+TEST_F(OrderCacheTest, F1_Fills_EarliestFirst) {
+    cache.addOrder(Order{"1", "SecId1", "Sell", 100, "User1", "CompanyA"});
+    cache.addOrder(Order{"2", "SecId1", "Sell", 100, "User1", "CompanyB"});
+    cache.addOrder(Order{"3", "SecId1", "Sell", 100, "User1", "CompanyA"});
+    cache.addOrder(Order{"4", "SecId1", "Buy", 150, "User2", "CompanyC"});
+    ASSERT_EQ(cache.getOrder("1").filledQty(), 100u);
+    ASSERT_EQ(cache.getOrder("2").filledQty(), 50u);
+    ASSERT_EQ(cache.getOrder("3").filledQty(), 0u);
+    ASSERT_EQ(cache.getOrder("4").workingQty(), 0u);
+
+    cache.cancelOrder("1");   // the next ones take its place
+    ASSERT_EQ(cache.getOrder("2").filledQty(), 100u);
+    ASSERT_EQ(cache.getOrder("3").filledQty(), 50u);
+
+    // buys: C 150, A 50. A can only take B's 100 lots, so C must take A's 100
+    cache.addOrder(Order{"5", "SecId1", "Buy", 50, "User2", "CompanyA"});
+    ASSERT_EQ(cache.getMatchingSizeForSecurity("SecId1"), 200u);
+    const std::vector<Order> all = cache.getAllOrders();
+    ASSERT_EQ(all.size(), 4u);
+    for (const Order& order : all)
+        ASSERT_TRUE(order.isFilled()) << order.str();
+}
+
+// Test F2: Matched pairs of a security do not include the other ones
+TEST_F(OrderCacheTest, F2_Fills_BySecurity) {
+    cache.addOrder(Order{"1", "SecId1", "Buy", 10, "User1", "CompanyA"});
+    cache.addOrder(Order{"2", "SecId1", "Sell", 30, "User2", "CompanyB"});
+    cache.addOrder(Order{"3", "SecId2", "Sell", 20, "User1", "CompanyA"});
+    cache.addOrder(Order{"4", "SecId2", "Buy", 5, "User2", "CompanyB"});
+    cache.addOrder(Order{"5", "SecId3", "Buy", 5, "User2", "CompanyB"});
+    ASSERT_EQ(cache.getAllOrderMatches().size(), 2u);
+    ASSERT_TRUE(cache.getOrderMatchesBySecurity("SecId3").empty());
+    ASSERT_TRUE(cache.getOrderMatchesBySecurity("Unknown").empty());
+    const std::vector<OrderFill> fills = cache.getOrderMatchesBySecurity("SecId2");
+    ASSERT_EQ(fills.size(), 1u);
+    ASSERT_EQ(fills[0].buyOrderId(), "4");
+    ASSERT_EQ(fills[0].sellOrderId(), "3");
+    ASSERT_EQ(fills[0].qty(), 5u);
+}
+
+// Test F3: On random books, pairs are valid trades that add up to the matched size and to the filled
+// quantities, and each order gets what it adds to the best match of the earlier orders on its side
+TEST_F(OrderCacheTest, F3_Fills_RandomAreValid) {
+    for (unsigned int seed = 0; seed < 1500; seed++) {
+        std::mt19937 rnd(seed);
+        OrderCache book;
+        book.setVerbose(false);
+        std::vector<oracle::TestOrder> live;
+        const unsigned int count = 1 + rnd() % 14;
+        for (unsigned int i = 0; i < count; i++) {
+            live.push_back(oracle::randomOrder(rnd, std::to_string(i)));
+            live.back().sec = "Sec0";
+            live.back().qty = rnd() % 12;
+            if (seed % 3 == 0 && rnd() % 2)
+                live.back().company = "Company0";   // a company large enough to limit the match
+            book.addOrder(live.back().make());
+        }
+        if (count > 2) {   // orders are not stored in arrival order after a cancel
+            const size_t victim = rnd() % live.size();
+            book.cancelOrder(live[victim].id);
+            live.erase(live.begin() + victim);
+        }
+
+        std::map<std::string, oracle::TestOrder> byId;
+        for (const oracle::TestOrder& o : live)
+            byId.emplace(o.id, o);
+        std::map<std::string, unsigned long long> filled;
+        std::set<std::pair<std::string, std::string>> pairs;
+        unsigned long long total = 0;
+        const std::vector<OrderFill> fills = book.getOrderMatchesBySecurity("Sec0");
+        for (const OrderFill& fill : fills) {
+            const oracle::TestOrder& buy = byId.at(fill.buyOrderId());
+            const oracle::TestOrder& sell = byId.at(fill.sellOrderId());
+            ASSERT_EQ(buy.side, "Buy");
+            ASSERT_EQ(sell.side, "Sell");
+            ASSERT_NE(buy.company, sell.company) << "seed " << seed;
+            ASSERT_GT(fill.qty(), 0u);
+            ASSERT_TRUE(pairs.insert({ buy.id, sell.id }).second) << "pair reported twice, seed " << seed;
+            filled[buy.id] += fill.qty();
+            filled[sell.id] += fill.qty();
+            total += fill.qty();
+        }
+        ASSERT_EQ(total, oracle::maxFlow(live)) << "seed " << seed;
+        ASSERT_LE(fills.size(), live.size() + 1);
+
+        for (const std::string side : { "Buy", "Sell" }) {
+            std::vector<oracle::TestOrder> earlier;
+            for (const oracle::TestOrder& o : live)
+                if (o.side != side)
+                    earlier.push_back(o);
+            unsigned long long before = 0;
+            for (const oracle::TestOrder& o : live) {
+                if (o.side != side)
+                    continue;
+                earlier.push_back(o);
+                const unsigned long long after = oracle::maxFlow(earlier);
+                ASSERT_EQ(book.getOrder(o.id).filledQty(), after - before) << "seed " << seed << ", order " << o.id;
+                ASSERT_EQ(filled[o.id], after - before) << "seed " << seed << ", order " << o.id;
+                before = after;
+            }
+        }
+    }
+}
+
+
 #ifdef EXTENDED_TESTING
 
 // Extended Test 1:  multithread std::cout (C++17 implementation)
