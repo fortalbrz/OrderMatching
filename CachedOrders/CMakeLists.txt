@@ -54,6 +54,9 @@ if(BUILD_TESTING)
   target_compile_definitions(runUnitTests PRIVATE EXTENDED_TESTING)
   target_link_libraries(runUnitTests PRIVATE ordercache GTest::gtest)
 
+  if(ORDERCACHE_SANITIZE AND NOT WIN32)
+    target_compile_definitions(runUnitTests PRIVATE KEEP_LIBRARY_NEW)
+  endif()
   if(MINGW AND NOT ORDERCACHE_SANITIZE)
     # runs without the compiler's DLLs, and lets the tests replace every operator new
     target_link_options(runUnitTests PRIVATE -static)
