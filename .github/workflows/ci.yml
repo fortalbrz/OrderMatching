@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cmake:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux GCC, os: ubuntu-latest, cxx: g++, type: Release }
+          - { name: Linux Clang, os: ubuntu-latest, cxx: clang++, type: Release }
+          - { name: "Linux ASan + UBSan", os: ubuntu-latest, cxx: clang++, type: RelWithDebInfo, sanitize: "address,undefined" }
+          - { name: Linux ThreadSanitizer, os: ubuntu-latest, cxx: clang++, type: RelWithDebInfo, sanitize: thread }
+          - { name: macOS Clang, os: macos-latest, cxx: clang++, type: Release }
+          - { name: Windows MSVC Release, os: windows-2022, type: Release }
+          - { name: Windows MSVC Debug, os: windows-2022, type: Debug }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: >
+          cmake -S CachedOrders -B build -DCMAKE_BUILD_TYPE=${{ matrix.type }}
+          ${{ matrix.cxx && format('-DCMAKE_CXX_COMPILER={0}', matrix.cxx) }}
+          ${{ matrix.sanitize && format('"-DORDERCACHE_SANITIZE={0}"', matrix.sanitize) }}
+      - name: Build
+        run: cmake --build build --config ${{ matrix.type }} --parallel
+      - name: Test
+        run: ctest --test-dir build -C ${{ matrix.type }} --output-on-failure --timeout 300
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
+  visual-studio:
+    name: CachedOrders.sln ${{ matrix.configuration }} ${{ matrix.platform }}
+    runs-on: windows-2022
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+        platform: [x64, x86]
+    env:
+      CL: /DEXTENDED_TESTING
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: microsoft/setup-msbuild@v3
+      - name: Restore packages
+        run: nuget restore CachedOrders/CachedOrders.sln
+      - name: Build
+        run: msbuild CachedOrders/CachedOrders.sln /m /p:Configuration=${{ matrix.configuration }} /p:Platform=${{ matrix.platform }}
+      - name: Test
+        shell: bash
+        run: |
+          dir=CachedOrders/${{ matrix.platform == 'x64' && 'x64/' || '' }}${{ matrix.configuration }}
+          "$dir/CachedOrders.exe" > output.txt || { grep -v '^\[ *\(RUN\|OK\)' output.txt | tail -60; exit 1; }
+          tail -3 output.txt
