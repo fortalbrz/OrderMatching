@@ -1,5 +1,7 @@
 # Implementation for a simple "exchange-like" order matcher.
 
+![logo](docs/img/logo_animated.gif)
+
 May 24th, 2024
 
 [Jorge Albuquerque, Ph.D](https://www.linkedin.com/in/jorgealbuquerque/)
@@ -47,75 +49,125 @@ The orders can be "partially filled" as well:
 
 
 
-Quick, accurate order matching is a critical component of an exchange. Investors, particularly active investors and day traders, will look for ways to minimize inefficiencies in trading from every possible source. A slow order-matching system may cause buyers or sellers to execute trades at less-than-ideal prices, eating into investors’ profits. If some order-matching protocols tend to favor buyers, and others favor sellers, these methods become exploitable.
+Quick, accurate order matching is a critical component of an exchange. Investors, particularly active investors and day traders, will look for ways to minimize inefficiencies in trading from every possible source. A slow order-matching system may cause buyers or sellers to execute trades at less-than-ideal prices, eating into investorsâ€™ profits. If some order-matching protocols tend to favor buyers, and others favor sellers, these methods become exploitable.
 
-This is one of the areas where high-frequency trading (HFT) was able to improve efficiency. Exchanges aim to prioritize trades in a way that benefits buyers and sellers equally so as to maximize order volume—the lifeblood of the exchange ([investopedia](https://www.investopedia.com/terms/m/matchingorders.asp)).
+This is one of the areas where high-frequency trading (HFT) was able to improve efficiency. Exchanges aim to prioritize trades in a way that benefits buyers and sellers equally so as to maximize order volumeâ€”the lifeblood of the exchange ([investopedia](https://www.investopedia.com/terms/m/matchingorders.asp)).
 
 
 ## The Code
 
-**Remark**: this is not a optimal code, just a C++17 exercise (STL only)!
+**Remark**: this is a C++17 exercise that only uses the standard library.
 
-The current solution DOES NOT take into account order prices (i.e., assuming ALL orders as MARKET orders). 
+The solution DOES NOT take into account order prices (i.e., assuming ALL orders as MARKET orders). The code ONLY uses the VOLUME (i.e., order quantity of lots) as matching criteria, and one restriction: **a company does not trade with itself**. Specifying different criteria, a different algorithmic approach should be used!
 
-The code ONLY uses the VOLUME (i.e., order quantity of lots) as matching criteria. The code also DOES NOT uses any other financial related criteria (e.g. the number of transactions, filled quantities, moneyness, etc). 
+### Algorithm
 
-In practice, this is a FIFO algorithm (or price-time-priority algorithm), the earliest active buy order takes priority over any subsequent order.
+`getMatchingSizeForSecurity()` returns the largest quantity that can trade for a security, given the orders that are in the cache at that moment. Finding it is a maximum flow problem which, with this single restriction, has a closed form (max-flow/min-cut theorem):
 
-Specifing different criteria, a different algorithmical approach should be used!!
+    matched = min(B, S, B + S - max t(c))
 
-Assuming only the time execution as the only criteria, this code follow time complexity O(n) of algorithm described as "unsorted greedy" order pair matching (Algorithm 1, page 31) in [Jonsou, V. and Steen, A. (2023)](https://www.diva-portal.org/smash/get/diva2:1765801/FULLTEXT01.pdf).
+where `B` and `S` are the total lots to buy and to sell, and `t(c)` is the total lots of company `c`, on both sides. Therefore there is no search for counterparties: adding or cancelling an order updates the totals, and the result is ready to be read.
 
-The algorithm was adapted to multithreading (with locking at order filling level), and O(1) random access for different security or users. 
+The previous version used the "unsorted greedy" pair matching (Algorithm 1, page 31) of [Jonsou, V. and Steen, A. (2023)](https://www.diva-portal.org/smash/get/diva2:1765801/FULLTEXT01.pdf). First-come pairs may leave a company facing only itself, and so match less than possible. Example, with 100 lots each: `Sell B`, `Sell A`, `Buy C`, `Buy A` matched 100 (C with B); the maximum is 200 (C with A, A with B).
 
-There are also, *two* main available approaches for order matching including on this code:
- - searches for matches at "getMatchingSizeForSecurity()" (multithread), case USE_CACHED_MATCHING_AT_ADD_ORDER is NOT defined (see bellow)
- - searches for matches at "addOrder()", case macro USE_CACHED_MATCHING_AT_ADD_ORDER is defined (see bellow)
+**Which orders are filled**: `getAllOrders()` and `getOrder()` report the working and filled quantities, and `getAllOrderMatches()` / `getOrderMatchesBySecurity()` report the pairs. Earlier orders are filled first, as long as that does not reduce the matched size. They always describe the orders in the cache: cancelling an order gives its counterparties back to the others.
 
-On second approach, the matches values are found at insertion time ("addOrder") are stored in cached.
-Threrefore there is no computational effort on calling the critical method "getMatchingSizeForSecurity()" (that works as a simple read-only property, *i.e.*, O(1))
+### Complexity
+
+| Method | Time |
+|---|---|
+| `addOrder()`, `cancelOrder()` | O(log c), c = companies trading the security |
+| `getMatchingSizeForSecurity()` | O(1), takes no locks |
+| `cancelOrdersForUser()` | proportional to the orders of the user |
+| `cancelOrdersForSecIdWithMinimumQty()` | proportional to the orders of the security |
+| `getAllOrders()`, `getAllOrderMatches()` | O(n log n) |
+| `getOrder()` | up to O(k) after a change on the security, k = its orders; then O(1) if many orders are read |
+
+### Data structures and threads
+
+All methods are thread-safe.
+
+ - Order ids are in open addressing hash tables, split in 64 independent parts ("stripes") with a lock each, so threads seldom wait for each other.
+ - Securities and users are in hash tables that are read without locks. Their names, and the ones of companies, are kept until the cache is destroyed.
+ - Each order takes one cache line, in blocks that are reused.
+ - Batch cancels hold every stripe: other threads see all of their cancels or none (for size queries, that holds for each security). Listings copy a snapshot in the same way and are built after releasing the locks.
+
+### Notes
+
+ - The matched size is limited to the largest `unsigned int` (it does not overflow).
+ - Orders with a duplicated id are ignored, and so are orders with a side that is not "Buy" or "Sell" (in any case: "sell" and "SELL" are accepted, and listed as "Sell").
+ - If an order is partially filled when it is added, only its working quantity matches. To add orders that were read from a cache to another one, call `resetFills()` on them first.
+ - `getOrder()` and `operator[]` return a copy of the order.
+ - `setMultiThread()` is deprecated: it is kept for source compatibility and has no effect. `setVerbose()` controls the console messages of debug builds (`_DEBUG`).
 
 
-**Remark**: notes on "order" data structure:
+## Performance
 
-The problem interface expects a orders vector at "getAllOrders()". 
+Measured with GCC 16.2 (`-O3`) on Windows 11, Intel Core i7-8565U (4 cores, 8 threads). Medians, in nanoseconds: per call for add, query and cancel, and per order for the others. "Before" is the first version of this code.
 
-There is  design trade-off between:
-  - vector access interface on "getAllOrders()" (with O(1) using a internal vector state variable)
-  - batch removal of orders on "cancelOrdersForUser()" and "cancelOrdersForSecIdWithMinimumQty()" interfaces
+| Orders | | Add | Query | Cancel | Cancel by user | Cancel by security | List all |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1,000 | before | 1,795 | 447 | 1,316 | 3,241 | 1,215 | 153 |
+| | now | 1,036 | 27 | 155 | 640 | 111 | 336 |
+| 10,000 | before | 2,755 | 439 | 4,509 | 4,739 | 3,881 | 147 |
+| | now | 512 | 26 | 188 | 182 | 87 | 238 |
+| 100,000 | before | 5,284 | 429 | 11,067 | 10,317 | 4,778 | 141 |
+| | now | 544 | 36 | 392 | 172 | 138 | 317 |
+| 1,000,000 | now | 931 | 59 | 659 | 283 | 186 | 471 |
 
-Current implementation uses a internal list of orders data structure in order to remove items with O(1), and therefore the batch orders removal methods (above) can be O(n), otherwise they will be O(n.m). The trade-off is that the current "getAllOrders()" method is O(n) instead of O(1) as expected.
+Listing is slower than before because it now works out the filled quantities; in exchange, the cache is only locked while a compact copy is made.
 
+Several threads on the same cache, in million operations per second:
 
-**Remark**: getters and setters
+| Threads | Add + cancel, before | now | Add + cancel + 8 queries, before | now |
+|---:|---:|---:|---:|---:|
+| 1 | 0.44 | 2.56 | 1.63 | 10.66 |
+| 2 | 0.14 | 3.18 | 0.53 | 14.33 |
+| 4 | 0.10 | 4.81 | 0.36 | 21.76 |
+| 8 | 0.04 | 6.25 | 0.21 | 27.96 |
 
-There are two class properties defined only for testing purposes / performance comparision:
- - multiThread() / setMultiThread(): enable/disable multi-thread support
- - verbose() / setVerbose(): enable/disable full verbosity on debug mode (_DEBUG)
+The orders are spread over 200 securities. Adds and cancels on the same security wait for each other, so a single busy security gains little from more threads (queries are not affected).
 
+Remark: on this table, "before" uses `std::mutex` in place of `std::shared_timed_mutex`, which does not work reliably under contention on this GCC build.
+
+Reproduce with `runBenchmark`. The numbers depend on the machine and vary between runs. The 29.19M ops/s on the logo are from an earlier measurement of the last column (8 threads, add + cancel + 8 queries).
 
 
 ## Compilation
+
+### CMake
+
+    cmake -S CachedOrders -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --config Release
+    ctest --test-dir build -C Release --output-on-failure
+
+Requires CMake 3.20. GoogleTest is downloaded if it is not installed. Add `-G Ninja` to use Ninja. Options:
+
+ - `-DORDERCACHE_NATIVE=ON`: optimizes for the CPU of this machine
+ - `-DORDERCACHE_SANITIZE=address,undefined`: enables sanitizers (GCC/Clang)
+ - `-DBUILD_TESTING=OFF`: does not build the tests
+
+Tested with GCC 16.2 and Clang 23.1 on Windows.
 
 ### Visual Studio 2022 IDE
 
 Opens the file "CachedOrders.sln"
 
 
-### Platform agnostic
-
-Runs the CMakeLists.txt file
-
-
 ## Compilation flags
 
-    #define USE_CACHED_MATCHING_AT_ADD_ORDER       - uses the order matching at insertion time (see description above)
-    #define EXTENDED_INTERFACE                     - enables extended interfaces for gets orders matched pairs (see description above)
     #define THROW_EXCEPTIONS                       - enables the validation of methods parameters throwing exceptions (DO NOT USE THIS with the unit tests)
-    #define EXTENDED_TESTING                       - runs aditional unit tests (more tests) :) 
-    #define SHOW_EXECUTION_TIMES                   - shows execution times on console (debug only)
+    #define EXTENDED_TESTING                       - runs aditional unit tests (more tests) :) (enabled by CMake)
+    #define SHOW_EXECUTION_TIMES                   - shows execution times on console
     #define _DEBUG                                 - enables debug messages on console (automatically defined on Visual Studio IDE when selecting "Debug/Release" configuration)
     #define _CRT_SECURE_NO_WARNINGS                - disables some warnings on Visual Studio IDE
+
+
+
+## Author
+
+- **[Jorge Albuquerque](mailto:quantamentalguy@gmail.com)**, Ph.D. [[LinkedIn](https://www.linkedin.com/in/jorgealbuquerque)] [[X](https://x.com/quantamentalguy)]
+- GitHub: [fortalbrz/OrderMatching](https://github.com/fortalbrz/OrderMatching)
 
 
 ## License
