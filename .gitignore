@@ -18,6 +18,7 @@
 *.obj
 *.zip
 *.txt
+!LICENSES/*.txt
 
 # Precompiled Headers
 *.gch
